@@ -544,8 +544,8 @@ export type CompleteInput = {
 };
 
 /**
- * Mark done + pending assessment. For recurring templates, schedules the next
- * cycle as a waiting instance (assignee cleared). Points are not awarded here.
+ * Mark done + auto-approve (v1 admin UI mode). For recurring templates,
+ * schedules the next cycle as a waiting instance (assignee cleared).
  */
 export function completeInstance(
   store: HouseholdModelStore,
@@ -577,15 +577,19 @@ export function completeInstance(
     status: "done",
     completedAt: now,
   };
+  const templateForAward = current.templateId
+    ? store.templates.find((t) => t.id === current.templateId)
+    : undefined;
+  const personId = input.personId || current.assigneePersonId || undefined;
+  const award = Math.max(
+    0,
+    Math.floor(Number(templateForAward?.points ?? DEFAULT_TASK_POINTS)),
+  );
   const completion: CompletionEvent = {
     id: newId("comp"),
     instanceId: current.id,
     ...(current.templateId ? { templateId: current.templateId } : {}),
-    ...(input.personId
-      ? { personId: input.personId }
-      : current.assigneePersonId
-        ? { personId: current.assigneePersonId }
-        : {}),
+    ...(personId ? { personId } : {}),
     completedAt: now,
     ...(input.actualMinutes !== undefined
       ? { actualMinutes: input.actualMinutes }
@@ -600,7 +604,10 @@ export function completeInstance(
           proofExpiresAt: proofExpiresAt(now),
         }
       : {}),
-    assessmentStatus: "pending",
+    assessmentStatus: "approved",
+    pointsAwarded: award,
+    ...(personId ? { assessedByPersonId: personId } : {}),
+    assessedAt: now,
     createdAt: now,
   };
 

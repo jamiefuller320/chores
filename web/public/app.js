@@ -1707,21 +1707,52 @@ function isLiveInstanceStatus(status) {
 }
 
 /**
- * Daily miss rule: one open cycle per template. Retire extra open/assigned/
- * noticed rows (keep newest) and drop waiting rows that would promote into a
- * second open copy while one is already live.
+ * Daily miss rule: one open cycle per template. Also retire zombie
+ * open/assigned/noticed rows superseded by a newer completion (leftover
+ * assigned beds were killing the next day's waiting on every load).
  */
 function pickDuplicateInstanceRetires(instanceRows) {
   const rows = instanceRows ?? [];
+  const retireIds = new Set();
+
+  // 1) Open cycles started at/before a later completion for the same template
+  // are leftovers from an earlier day — retire them so waiting can survive.
+  const latestDoneMsByTemplate = new Map();
+  for (const row of rows) {
+    if (row.status !== "done") continue;
+    const templateId = row.template_id ?? row.templateId;
+    if (!templateId) continue;
+    const doneMs =
+      Date.parse(
+        row.completed_at ||
+          row.completedAt ||
+          row.created_at ||
+          row.createdAt ||
+          0,
+      ) || 0;
+    const prev = latestDoneMsByTemplate.get(templateId) || 0;
+    if (doneMs > prev) latestDoneMsByTemplate.set(templateId, doneMs);
+  }
+  for (const row of rows) {
+    if (!isOpenLikeInstanceStatus(row.status)) continue;
+    const templateId = row.template_id ?? row.templateId;
+    if (!templateId) continue;
+    const latestDone = latestDoneMsByTemplate.get(templateId);
+    if (latestDone == null) continue;
+    const openMs = Date.parse(row.created_at || row.createdAt || 0) || 0;
+    if (openMs <= latestDone) retireIds.add(row.id);
+  }
+
+  // 2) Classic one-live-cycle dedupe among remaining live rows.
   const byTemplate = new Map();
   for (const row of rows) {
     const templateId = row.template_id ?? row.templateId;
     if (!templateId || !isLiveInstanceStatus(row.status)) continue;
+    if (retireIds.has(row.id)) continue;
     const list = byTemplate.get(templateId) || [];
     list.push(row);
     byTemplate.set(templateId, list);
   }
-  const retireIds = new Set();
   for (const list of byTemplate.values()) {
     const openLike = list
       .filter((row) => isOpenLikeInstanceStatus(row.status))
@@ -1779,6 +1810,7 @@ function retireDuplicateTemplateInstancesLocal(store) {
         template_id: row.templateId ?? row.template_id,
         status: row.status,
         created_at: row.createdAt ?? row.created_at,
+        completed_at: row.completedAt ?? row.completed_at,
       })),
     ),
   );
@@ -1786,6 +1818,225 @@ function retireDuplicateTemplateInstancesLocal(store) {
   const instances = store.instances.map((row) =>
     ids.has(row.id) ? { ...row, status: "retired" } : row,
   );
+  return { store: { ...store, instances }, changed: true };
+}
+
+/**
+ * Admin UI mode: leftover pending completions (stale PWA / older clients)
+ * should still count on the weekly scoreboard. Idempotent.
+ */
+function healPendingApprovalsInCompletions(completionRows, templateMap) {
+  if (!ADMIN_UI_MODE) {
+    return { completions: completionRows ?? [], changed: false };
+  }
+  let changed = false;
+  const completions = (completionRows ?? []).map((row) => {
+    const status = row.assessment_status ?? row.assessmentStatus;
+    const personId = row.person_id ?? row.personId;
+    if (status !== "pending" || !personId) return row;
+    const templateId = row.template_id ?? row.templateId;
+    const template = templateId ? templateMap.get(templateId) : null;
+    const award = Math.max(
+      0,
+      Math.floor(Number(template?.points ?? DEFAULT_TASK_POINTS)),
+    );
+    const completedAt = row.completed_at ?? row.completedAt;
+    changed = true;
+    if (row.assessment_status !== undefined || row.points_awarded !== undefined) {
+      return {
+        ...row,
+        assessment_status: "approved",
+        points_awarded: award,
+        assessed_at: row.assessed_at ?? completedAt ?? new Date().toISOString(),
+        assessed_by_person_id: row.assessed_by_person_id ?? personId,
+      };
+    }
+    return {
+      ...row,
+      assessmentStatus: "approved",
+      pointsAwarded: award,
+      assessedAt: row.assessedAt ?? completedAt ?? new Date().toISOString(),
+      assessedByPersonId: row.assessedByPersonId ?? personId,
+    };
+  });
+  return { completions, changed };
+}
+
+async function healPendingApprovalsRich(completionRows, templateMap) {
+  const beforeById = new Map(
+    (completionRows ?? []).map((row) => [row.id, row]),
+  );
+  const { completions, changed } = healPendingApprovalsInCompletions(
+    completionRows,
+    templateMap,
+  );
+  if (!changed) return { completions: completionRows ?? [], changed: false };
+  const now = new Date().toISOString();
+  await Promise.all(
+    completions
+      .filter((row) => {
+        const before = beforeById.get(row.id);
+        const was =
+          (before?.assessment_status ?? before?.assessmentStatus) === "pending";
+        const nextStatus = row.assessment_status ?? row.assessmentStatus;
+        return was && nextStatus === "approved";
+      })
+      .map((row) =>
+        supabaseRequest(
+          `completion_events?id=eq.${encodeURIComponent(row.id)}`,
+          {
+            method: "PATCH",
+            headers: { Prefer: "return=minimal" },
+            body: JSON.stringify({
+              assessment_status: "approved",
+              points_awarded:
+                row.points_awarded ?? row.pointsAwarded ?? DEFAULT_TASK_POINTS,
+              assessed_at:
+                row.assessed_at ??
+                row.assessedAt ??
+                row.completed_at ??
+                row.completedAt ??
+                now,
+              assessed_by_person_id:
+                row.assessed_by_person_id ??
+                row.assessedByPersonId ??
+                row.person_id ??
+                row.personId ??
+                null,
+            }),
+          },
+        ).catch((error) => {
+          console.warn("Heal pending approval failed", row.id, error);
+        }),
+      ),
+  );
+  return { completions, changed: true };
+}
+
+/**
+ * Active recurring templates with no live instance (e.g. Delete retired the
+ * waiting row, or scheduleNext skipped) get a fresh open/waiting cycle.
+ */
+function planMissingRecurringCycles(instanceRows, templateMap) {
+  const liveTemplates = new Set();
+  const latestDoneByTemplate = new Map();
+  for (const row of instanceRows ?? []) {
+    const templateId = row.template_id ?? row.templateId;
+    if (!templateId) continue;
+    if (isLiveInstanceStatus(row.status)) liveTemplates.add(templateId);
+    if (row.status !== "done") continue;
+    const doneMs =
+      Date.parse(row.completed_at || row.completedAt || row.created_at || 0) ||
+      0;
+    const prev = latestDoneByTemplate.get(templateId);
+    if (!prev || doneMs > prev.ms) {
+      latestDoneByTemplate.set(templateId, { ms: doneMs, row });
+    }
+  }
+  const plans = [];
+  const nowMs = Date.now();
+  for (const [templateId, template] of templateMap.entries()) {
+    if (!template || template.active === false) continue;
+    const kind = template.kind || "once";
+    if (kind === "once") continue;
+    if (liveTemplates.has(templateId)) continue;
+    const latest = latestDoneByTemplate.get(templateId);
+    const completedAt =
+      latest?.row?.completed_at ||
+      latest?.row?.completedAt ||
+      new Date().toISOString();
+    const dueAt = nextDueAt(
+      completedAt,
+      kind,
+      template.recurrence_interval ?? template.recurrenceInterval,
+      template.recurrence_unit ?? template.recurrenceUnit,
+    );
+    const dueMs = dueAt ? Date.parse(dueAt) : nowMs;
+    const status =
+      !dueAt || Number.isNaN(dueMs) || dueMs <= nowMs ? "open" : "waiting";
+    plans.push({
+      templateId,
+      template,
+      dueAt: dueAt ?? null,
+      status,
+      completedAt,
+    });
+  }
+  return plans;
+}
+
+async function ensureMissingRecurringCyclesRich(instanceRows, templateMap) {
+  const plans = planMissingRecurringCycles(instanceRows, templateMap);
+  if (plans.length === 0) return false;
+  const now = new Date().toISOString();
+  await Promise.all(
+    plans.map((plan) =>
+      supabaseRequest("task_instances", {
+        method: "POST",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({
+          id: newId("inst"),
+          template_id: plan.templateId,
+          title: plan.template.title,
+          estimated_minutes: plan.template.estimated_minutes ?? 10,
+          status: plan.status,
+          assignee_person_id: null,
+          assignee: null,
+          opened_at: now,
+          due_at: plan.dueAt,
+          source: "schedule",
+          created_at: now,
+        }),
+      }).catch((error) => {
+        console.warn(
+          "Ensure missing recurring cycle failed",
+          plan.templateId,
+          error,
+        );
+      }),
+    ),
+  );
+  return true;
+}
+
+function ensureMissingRecurringCyclesLocal(store) {
+  const templateMap = new Map(
+    (store.templates ?? []).map((t) => [
+      t.id,
+      {
+        ...t,
+        active: t.active !== false,
+        kind: t.kind ?? "once",
+        recurrence_interval: t.recurrenceInterval ?? t.recurrence_interval,
+        recurrence_unit: t.recurrenceUnit ?? t.recurrence_unit,
+        estimated_minutes: t.estimatedMinutes ?? t.estimated_minutes,
+      },
+    ]),
+  );
+  const instanceRows = (store.instances ?? []).map((row) => ({
+    id: row.id,
+    template_id: row.templateId ?? row.template_id,
+    status: row.status,
+    created_at: row.createdAt ?? row.created_at,
+    completed_at: row.completedAt ?? row.completed_at,
+  }));
+  const plans = planMissingRecurringCycles(instanceRows, templateMap);
+  if (plans.length === 0) return { store, changed: false };
+  const now = new Date().toISOString();
+  const instances = [
+    ...store.instances,
+    ...plans.map((plan) => ({
+      id: newId("inst"),
+      templateId: plan.templateId,
+      title: plan.template.title,
+      status: plan.status,
+      dueAt: plan.dueAt || undefined,
+      openedAt: now,
+      createdAt: now,
+      source: "schedule",
+      estimatedMinutes: plan.template.estimated_minutes ?? 10,
+    })),
+  ];
   return { store: { ...store, instances }, changed: true };
 }
 
@@ -2267,18 +2518,22 @@ async function fetchRichBoard(status) {
   const nextTemplates = new Map(
     (templateRows ?? []).map((row) => [row.id, row]),
   );
-  const nextCompletions = completionRows ?? [];
+  const pendingHeal = await healPendingApprovalsRich(
+    completionRows ?? [],
+    nextTemplates,
+  );
+  const boardCompletions = pendingHeal.completions;
 
   const reset = await maybeWeeklyPointsResetRich(
     nextPeople,
-    nextCompletions,
+    boardCompletions,
     metaRow,
     nextAdjustments,
   );
   nextPeople = reset.people ?? nextPeople;
   const nextScoreRows = computeScoreboard(
     nextPeople,
-    nextCompletions,
+    boardCompletions,
     reset.lastResetAt,
     nextAdjustments,
   );
@@ -2291,18 +2546,34 @@ async function fetchRichBoard(status) {
     healedDone || retiredJunk || retiredDupes
       ? await supabaseRequest("task_instances?select=*&order=created_at.desc")
       : instanceRows;
-  const promoted = await promoteDueWaitingRich(afterDedupe);
-  const released = await releaseExpiredClaimsRich(afterDedupe);
-  if (healedDone || retiredJunk || retiredDupes || promoted || released) {
+  const ensured = await ensureMissingRecurringCyclesRich(
+    afterDedupe,
+    nextTemplates,
+  );
+  const afterEnsure = ensured
+    ? await supabaseRequest("task_instances?select=*&order=created_at.desc")
+    : afterDedupe;
+  const promoted = await promoteDueWaitingRich(afterEnsure);
+  const released = await releaseExpiredClaimsRich(afterEnsure);
+  if (
+    healedDone ||
+    retiredJunk ||
+    retiredDupes ||
+    ensured ||
+    promoted ||
+    released
+  ) {
     rows = await supabaseRequest(
       "task_instances?select=*&order=created_at.desc",
     );
+  } else {
+    rows = afterEnsure;
   }
 
   return {
     people: nextPeople,
     templatesById: nextTemplates,
-    completions: nextCompletions,
+    completions: boardCompletions,
     pointsAdjustments: nextAdjustments,
     scoreRows: nextScoreRows,
     pointsHistory: reset.history,
@@ -2311,7 +2582,7 @@ async function fetchRichBoard(status) {
       rows,
       status,
       nextTemplates,
-      nextCompletions,
+      boardCompletions,
     ),
   };
 }
@@ -3055,15 +3326,19 @@ async function scheduleNextRich(chore, completedAt) {
   }
   // Daily miss / no duplicate cycle: skip spawn when this template already
   // has an open, assigned, noticed, or waiting instance (excluding the one
-  // just completed).
+  // just completed). Fail closed on check errors so we never stack a waiting
+  // row beside a leftover assigned cycle (dedupe would then kill the waiting).
+  let hasLiveCycle = false;
   try {
     const existing = await supabaseRequest(
       `task_instances?select=id,status&template_id=eq.${encodeURIComponent(template.id)}&status=in.(noticed,open,assigned,waiting)&id=neq.${encodeURIComponent(chore.id)}&limit=1`,
     );
-    if (existing?.length) return;
+    hasLiveCycle = Boolean(existing?.length);
   } catch (error) {
-    console.warn("Duplicate-cycle check failed", error);
+    console.warn("Duplicate-cycle check failed; skipping re-raise", error);
+    return;
   }
+  if (hasLiveCycle) return;
   const dueAt = nextDueAt(
     completedAt,
     template.kind,
@@ -3565,8 +3840,20 @@ function applyLocalWeeklyPointsReset(store) {
 
 function listLocal(status) {
   let store = loadLocalV2();
+  const templateMapForHeal = new Map(
+    (store.templates ?? []).map((t) => [t.id, t]),
+  );
+  const pendingPass = healPendingApprovalsInCompletions(
+    store.completions ?? [],
+    templateMapForHeal,
+  );
+  if (pendingPass.changed) {
+    store = { ...store, completions: pendingPass.completions };
+  }
   const dupePass = retireDuplicateTemplateInstancesLocal(store);
   store = dupePass.store;
+  const ensurePass = ensureMissingRecurringCyclesLocal(store);
+  store = ensurePass.store;
   store = applyLocalWeeklyPointsReset(
     releaseLocalClaims(promoteLocalWaiting(store)),
   );
@@ -3574,7 +3861,13 @@ function listLocal(status) {
   store = healPass.store;
   const junkPass = retireAgentTestJunkLocal(store);
   store = junkPass.store;
-  if (dupePass.changed || healPass.changed || junkPass.changed) {
+  if (
+    dupePass.changed ||
+    ensurePass.changed ||
+    healPass.changed ||
+    junkPass.changed ||
+    pendingPass.changed
+  ) {
     saveLocalV2(store);
   }
   people = store.people.map((p) => toPersonView(p)).filter(Boolean);
@@ -4889,8 +5182,18 @@ function mergeRecentCreatesIntoList() {
       recentCreates.delete(id);
       continue;
     }
+    // Never re-pin a row that is already done/waiting/retired in memory.
+    const status = entry.chore.instanceStatus || entry.chore.status;
+    if (
+      status === "done" ||
+      status === "waiting" ||
+      status === "retired" ||
+      entry.chore.completedAt
+    ) {
+      recentCreates.delete(id);
+      continue;
+    }
     if (filter === "open" || filter === "all") {
-      const status = entry.chore.instanceStatus || entry.chore.status;
       const openLike =
         status === "noticed" ||
         status === "open" ||
@@ -6002,6 +6305,9 @@ async function finishComplete(chore, options = {}) {
       }
       saveLocalV2(store);
     }
+    // Drop optimistic create pin so quiet reload cannot re-inject the
+    // pre-complete open row (fingerprint would match and skip re-render).
+    recentCreates.delete(String(chore.id));
     const awarded = autoApproveOnComplete();
     const pts = awarded ? awardPointsForChore(chore) : 0;
     setStatus(

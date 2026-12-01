@@ -94,6 +94,15 @@ const sharedKeepBtn = document.querySelector("#shared-keep");
 const sharedCancelBtn = document.querySelector("#shared-cancel");
 const sharedCameraStatus = document.querySelector("#shared-camera-status");
 const sharedCameraStage = document.querySelector("#camera-dialog .camera-stage");
+const shareEnabledInput = document.querySelector("#share-enabled");
+const shareSplitFields = document.querySelector("#share-split-fields");
+const sharePeopleList = document.querySelector("#share-people-list");
+const shareSplitStatus = document.querySelector("#share-split-status");
+const shareRenegotiateDialog = document.querySelector("#share-renegotiate-dialog");
+const shareRenegotiatePeople = document.querySelector("#share-renegotiate-people");
+const shareRenegotiateStatus = document.querySelector("#share-renegotiate-status");
+const shareDisagreeDialog = document.querySelector("#share-disagree-dialog");
+const shareDisagreeWarning = document.querySelector("#share-disagree-warning");
 
 /** Base URL for this deploy (works on GitHub project Pages under /chores/). */
 const BASE = new URL("./", import.meta.url);
@@ -269,6 +278,16 @@ let openColorEditorPersonId = null;
 let templatesById = new Map();
 /** @type {Array<Record<string, unknown>>} */
 let completions = [];
+/** @type {Array<Record<string, unknown>>} */
+let shareNegotiations = [];
+/** @type {Array<Record<string, unknown>>} */
+let shareAllocations = [];
+/** True when share_* tables are missing (schema not migrated). */
+let shareTablesMissing = false;
+/** @type {string | null} */
+let pendingDisagreeNegotiationId = null;
+/** @type {string | null} */
+let pendingRenegotiateNegotiationId = null;
 /** @type {Array<{id: string, personId: string, points: number, reason?: string, createdAt: string, createdByPersonId?: string}>} */
 let pointsAdjustments = [];
 /** @type {Array<{personId: string, displayName: string, role: string, points: number}>} */
@@ -779,6 +798,318 @@ function awardPointsForChore(chore) {
         ? chore.points
         : DEFAULT_TASK_POINTS;
   return Math.max(0, Math.floor(Number(raw)));
+}
+
+function shareSqlReminder() {
+  return "Paste supabase/share-split.sql (or schema.sql) on School Compass to enable shared splits.";
+}
+
+function toShareNegotiationView(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    instanceId: row.instanceId ?? row.instance_id,
+    completionId: row.completionId ?? row.completion_id,
+    proposerPersonId: row.proposerPersonId ?? row.proposer_person_id,
+    status: row.status,
+    totalPoints: Number(row.totalPoints ?? row.total_points ?? 0),
+    participantCount: Number(
+      row.participantCount ?? row.participant_count ?? 0,
+    ),
+    disagreeCount: Number(row.disagreeCount ?? row.disagree_count ?? 0),
+    round: Number(row.round ?? 1),
+    createdAt: row.createdAt ?? row.created_at,
+    updatedAt: row.updatedAt ?? row.updated_at,
+  };
+}
+
+function toShareAllocationView(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    negotiationId: row.negotiationId ?? row.negotiation_id,
+    personId: row.personId ?? row.person_id,
+    sharePercent: Number(row.sharePercent ?? row.share_percent ?? 0),
+    points: row.points == null ? null : Number(row.points),
+    response: row.response ?? null,
+    respondedAt: row.respondedAt ?? row.responded_at ?? null,
+    awardCompletionId:
+      row.awardCompletionId ?? row.award_completion_id ?? null,
+    createdAt: row.createdAt ?? row.created_at,
+  };
+}
+
+function negotiationForCompletion(completionId) {
+  if (!completionId) return null;
+  return (
+    (shareNegotiations ?? [])
+      .map((row) => toShareNegotiationView(row))
+      .find((n) => n && n.completionId === completionId) || null
+  );
+}
+
+function negotiationForInstance(instanceId) {
+  if (!instanceId) return null;
+  const matches = (shareNegotiations ?? [])
+    .map((row) => toShareNegotiationView(row))
+    .filter((n) => n && n.instanceId === instanceId);
+  if (matches.length === 0) return null;
+  matches.sort(
+    (a, b) => Date.parse(b.updatedAt || b.createdAt || "") - Date.parse(a.updatedAt || a.createdAt || ""),
+  );
+  return matches[0];
+}
+
+function allocationsForNegotiation(negotiationId) {
+  return (shareAllocations ?? [])
+    .map((row) => toShareAllocationView(row))
+    .filter((a) => a && a.negotiationId === negotiationId);
+}
+
+/**
+ * Integer point shares that sum to totalPoints (largest remainder).
+ * @param {number} totalPoints
+ * @param {Array<{personId: string, sharePercent: number}>} parts
+ */
+function allocateSharePoints(totalPoints, parts) {
+  const total = Math.max(0, Math.floor(Number(totalPoints) || 0));
+  const cleaned = (parts ?? [])
+    .map((p) => ({
+      personId: p.personId,
+      sharePercent: Number(p.sharePercent),
+    }))
+    .filter((p) => p.personId && Number.isFinite(p.sharePercent) && p.sharePercent > 0);
+  if (cleaned.length === 0) return [];
+  const exact = cleaned.map((p) => {
+    const raw = (total * p.sharePercent) / 100;
+    const floor = Math.floor(raw);
+    return { ...p, points: floor, frac: raw - floor };
+  });
+  let remainder = total - exact.reduce((sum, p) => sum + p.points, 0);
+  const ranked = [...exact].sort(
+    (a, b) => b.frac - a.frac || a.personId.localeCompare(b.personId),
+  );
+  for (let i = 0; i < ranked.length && remainder > 0; i += 1) {
+    ranked[i].points += 1;
+    remainder -= 1;
+  }
+  const byId = new Map(ranked.map((p) => [p.personId, p.points]));
+  return cleaned.map((p) => ({
+    personId: p.personId,
+    sharePercent: p.sharePercent,
+    points: byId.get(p.personId) ?? 0,
+  }));
+}
+
+function normalizeShareDraft(entries, proposerPersonId) {
+  const selected = (entries ?? []).filter((e) => e.selected && e.personId);
+  if (!proposerPersonId) {
+    return { ok: false, error: "Choose who did it before sharing." };
+  }
+  if (!selected.some((e) => e.personId === proposerPersonId)) {
+    return { ok: false, error: "The person who did it must be in the share." };
+  }
+  if (selected.length < 2) {
+    return { ok: false, error: "Pick at least one other person to share with." };
+  }
+  let sum = 0;
+  for (const entry of selected) {
+    const pct = Number(entry.sharePercent);
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      return { ok: false, error: "Each share must be greater than 0%." };
+    }
+    sum += pct;
+  }
+  if (Math.round(sum * 100) !== 10000) {
+    return {
+      ok: false,
+      error: `Percents must total 100% (now ${sum.toFixed(1)}%).`,
+    };
+  }
+  return {
+    ok: true,
+    participants: selected.map((e) => ({
+      personId: e.personId,
+      sharePercent: Number(e.sharePercent),
+    })),
+  };
+}
+
+function equalSharePercents(count) {
+  if (count <= 0) return [];
+  const base = Math.floor((10000 / count)) / 100;
+  const parts = Array.from({ length: count }, () => base);
+  let sumBps = parts.reduce((s, p) => s + Math.round(p * 100), 0);
+  let i = 0;
+  while (sumBps < 10000) {
+    parts[i % count] = Math.round(parts[i % count] * 100 + 1) / 100;
+    sumBps += 1;
+    i += 1;
+  }
+  while (sumBps > 10000) {
+    parts[i % count] = Math.round(parts[i % count] * 100 - 1) / 100;
+    sumBps -= 1;
+    i += 1;
+  }
+  return parts;
+}
+
+function readSharePeopleDraft(container, proposerPersonId) {
+  if (!container) return [];
+  return [...container.querySelectorAll(".share-person-row")].map((row) => {
+    const checkbox = row.querySelector('input[type="checkbox"]');
+    const percentInput = row.querySelector('input[type="number"]');
+    const personId = checkbox?.value || row.dataset.personId || "";
+    const forced = personId === proposerPersonId;
+    return {
+      personId,
+      selected: forced || Boolean(checkbox?.checked),
+      sharePercent: Number(percentInput?.value || 0),
+    };
+  });
+}
+
+function renderSharePeoplePicker(
+  container,
+  {
+    proposerPersonId = null,
+    selectedIds = null,
+    percentsByPerson = null,
+    lockProposer = true,
+    statusEl = shareSplitStatus,
+    proposerLabel = "did it",
+  } = {},
+) {
+  if (!container) return;
+  container.innerHTML = "";
+  const activePeople = (people ?? []).filter((p) => p.active !== false);
+  const preselected =
+    selectedIds instanceof Set
+      ? selectedIds
+      : new Set(
+          selectedIds ??
+            (proposerPersonId ? [proposerPersonId] : []),
+        );
+  if (proposerPersonId) preselected.add(proposerPersonId);
+  const selectedList = activePeople.filter((p) => preselected.has(p.id));
+  const defaults = equalSharePercents(Math.max(selectedList.length, 2));
+  let defaultIdx = 0;
+  for (const person of activePeople) {
+    const selected = preselected.has(person.id);
+    const row = document.createElement("div");
+    row.className = `share-person-row${
+      lockProposer && person.id === proposerPersonId ? " is-locked" : ""
+    }`;
+    row.dataset.personId = person.id;
+    const label = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = person.id;
+    checkbox.checked = selected;
+    if (lockProposer && person.id === proposerPersonId) {
+      checkbox.checked = true;
+      checkbox.disabled = true;
+    }
+    const name = document.createElement("span");
+    name.textContent =
+      person.id === proposerPersonId
+        ? `${person.displayName} (${proposerLabel})`
+        : person.displayName;
+    label.append(checkbox, name);
+    const percent = document.createElement("input");
+    percent.type = "number";
+    percent.min = "0.01";
+    percent.max = "100";
+    percent.step = "0.01";
+    percent.inputMode = "decimal";
+    percent.setAttribute("aria-label", `Percent for ${person.displayName}`);
+    const preset =
+      percentsByPerson?.get?.(person.id) ??
+      (selected ? defaults[defaultIdx++] : 0);
+    percent.value = selected ? String(preset) : "";
+    percent.disabled = !selected;
+    checkbox.addEventListener("change", () => {
+      refreshSharePercentDefaults(container, proposerPersonId);
+      updateShareSplitStatus(container, proposerPersonId, statusEl);
+    });
+    percent.addEventListener("input", () => {
+      updateShareSplitStatus(container, proposerPersonId, statusEl);
+    });
+    row.append(label, percent);
+    container.append(row);
+  }
+  refreshSharePercentDefaults(container, proposerPersonId, {
+    onlyIfEmpty: true,
+    percentsByPerson,
+  });
+  updateShareSplitStatus(container, proposerPersonId, statusEl);
+}
+
+function refreshSharePercentDefaults(
+  container,
+  proposerPersonId,
+  { onlyIfEmpty = false, percentsByPerson = null } = {},
+) {
+  if (!container) return;
+  const rows = [...container.querySelectorAll(".share-person-row")];
+  const selectedRows = rows.filter((row) => {
+    const checkbox = row.querySelector('input[type="checkbox"]');
+    const personId = checkbox?.value || row.dataset.personId;
+    return personId === proposerPersonId || checkbox?.checked;
+  });
+  const defaults = equalSharePercents(selectedRows.length);
+  selectedRows.forEach((row, index) => {
+    const percent = row.querySelector('input[type="number"]');
+    const checkbox = row.querySelector('input[type="checkbox"]');
+    const personId = checkbox?.value || row.dataset.personId;
+    if (!percent) return;
+    percent.disabled = false;
+    const preset = percentsByPerson?.get?.(personId);
+    if (preset != null) {
+      percent.value = String(preset);
+      return;
+    }
+    if (!onlyIfEmpty || !percent.value) {
+      percent.value = String(defaults[index] ?? 0);
+    }
+  });
+  for (const row of rows) {
+    const checkbox = row.querySelector('input[type="checkbox"]');
+    const percent = row.querySelector('input[type="number"]');
+    const personId = checkbox?.value || row.dataset.personId;
+    const selected = personId === proposerPersonId || checkbox?.checked;
+    if (!selected && percent) {
+      percent.value = "";
+      percent.disabled = true;
+    }
+  }
+}
+
+function updateShareSplitStatus(container, proposerPersonId, statusEl) {
+  if (!statusEl) return;
+  if (shareTablesMissing) {
+    statusEl.textContent = shareSqlReminder();
+    return;
+  }
+  const draft = normalizeShareDraft(
+    readSharePeopleDraft(container, proposerPersonId),
+    proposerPersonId,
+  );
+  statusEl.textContent = draft.ok
+    ? `${draft.participants.length} people · 100%`
+    : draft.error || "";
+}
+
+function syncShareCompleteFields() {
+  const enabled = Boolean(shareEnabledInput?.checked);
+  shareSplitFields?.classList.toggle("hidden", !enabled);
+  if (enabled) {
+    const proposerId = completePersonSelect?.value || meSelect?.value || null;
+    renderSharePeoplePicker(sharePeopleList, {
+      proposerPersonId: proposerId,
+    });
+  }
+  if (shareSplitStatus && !enabled) shareSplitStatus.textContent = "";
 }
 
 function stepsToTextarea(steps) {
@@ -1579,9 +1910,12 @@ function rowToLegacyChore(row) {
 }
 
 function latestCompletionForInstance(instanceId, list = completions) {
-  const matches = (list ?? []).filter(
-    (c) => (c.instanceId ?? c.instance_id) === instanceId,
-  );
+  const matches = (list ?? []).filter((c) => {
+    if ((c.instanceId ?? c.instance_id) !== instanceId) return false;
+    // Sibling share awards are not the primary completion for the task card.
+    const shareOf = c.shareOfCompletionId ?? c.share_of_completion_id;
+    return !shareOf;
+  });
   if (matches.length === 0) return null;
   matches.sort((a, b) => {
     const ta = Date.parse(a.completedAt ?? a.completed_at ?? "") || 0;
@@ -1605,6 +1939,7 @@ function instanceToView(row, template, completionList = completions) {
   const completion = latestCompletionForInstance(row.id, completionList);
   const assessmentStatus =
     completion?.assessmentStatus ?? completion?.assessment_status ?? null;
+  const share = negotiationForInstance(row.id);
   const description =
     row.description || template?.description || undefined;
   return {
@@ -1629,6 +1964,10 @@ function instanceToView(row, template, completionList = completions) {
     points,
     completionId: completion?.id,
     assessmentStatus,
+    shareNegotiationId: share?.id,
+    shareStatus: share?.status,
+    shareDisagreeCount: share?.disagreeCount,
+    shareParticipantCount: share?.participantCount,
     mode: "instance",
   };
 }
@@ -1677,10 +2016,31 @@ function boardFingerprint(snapshot = null) {
       row.completeBy ?? null,
       row.assessmentStatus ?? null,
       row.completionId ?? null,
+      row.shareNegotiationId ?? null,
+      row.shareStatus ?? null,
+      row.shareDisagreeCount ?? null,
       row.templateId ?? null,
       row.referencePhotoPath ?? null,
       JSON.stringify(row.steps ?? []),
     ]),
+    shares: (shareNegotiations ?? []).map((n) => {
+      const view = toShareNegotiationView(n);
+      return view
+        ? [
+            view.id,
+            view.status,
+            view.disagreeCount,
+            view.round,
+            view.completionId,
+          ]
+        : [];
+    }),
+    shareAllocs: (shareAllocations ?? []).map((a) => {
+      const view = toShareAllocationView(a);
+      return view
+        ? [view.id, view.negotiationId, view.personId, view.sharePercent, view.response]
+        : [];
+    }),
   });
 }
 
@@ -1824,8 +2184,13 @@ function retireDuplicateTemplateInstancesLocal(store) {
 /**
  * Admin UI mode: leftover pending completions (stale PWA / older clients)
  * should still count on the weekly scoreboard. Idempotent.
+ * Skip ids in skipCompletionIds (active share negotiations stay pending).
  */
-function healPendingApprovalsInCompletions(completionRows, templateMap) {
+function healPendingApprovalsInCompletions(
+  completionRows,
+  templateMap,
+  skipCompletionIds = null,
+) {
   if (!ADMIN_UI_MODE) {
     return { completions: completionRows ?? [], changed: false };
   }
@@ -1834,6 +2199,9 @@ function healPendingApprovalsInCompletions(completionRows, templateMap) {
     const status = row.assessment_status ?? row.assessmentStatus;
     const personId = row.person_id ?? row.personId;
     if (status !== "pending" || !personId) return row;
+    if (skipCompletionIds?.has?.(row.id)) return row;
+    // Sibling share awards should never be healed as primary full-point awards.
+    if (row.share_of_completion_id || row.shareOfCompletionId) return row;
     const templateId = row.template_id ?? row.templateId;
     const template = templateId ? templateMap.get(templateId) : null;
     const award = Math.max(
@@ -1862,13 +2230,18 @@ function healPendingApprovalsInCompletions(completionRows, templateMap) {
   return { completions, changed };
 }
 
-async function healPendingApprovalsRich(completionRows, templateMap) {
+async function healPendingApprovalsRich(
+  completionRows,
+  templateMap,
+  skipCompletionIds = null,
+) {
   const beforeById = new Map(
     (completionRows ?? []).map((row) => [row.id, row]),
   );
   const { completions, changed } = healPendingApprovalsInCompletions(
     completionRows,
     templateMap,
+    skipCompletionIds,
   );
   if (!changed) return { completions: completionRows ?? [], changed: false };
   const now = new Date().toISOString();
@@ -2496,6 +2869,33 @@ function retireAgentTestJunkLocal(store) {
  * Fetch rich board without mutating globals — caller applies only if loadEpoch
  * still matches (drops in-flight poll results that would overwrite a newer save).
  */
+async function fetchShareBoardRich() {
+  try {
+    const [negotiationRows, allocationRows] = await Promise.all([
+      supabaseRequest("share_negotiations?select=*&order=updated_at.desc"),
+      supabaseRequest("share_allocations?select=*&order=created_at.asc"),
+    ]);
+    shareTablesMissing = false;
+    return {
+      negotiations: (negotiationRows ?? [])
+        .map((row) => toShareNegotiationView(row))
+        .filter(Boolean),
+      allocations: (allocationRows ?? [])
+        .map((row) => toShareAllocationView(row))
+        .filter(Boolean),
+    };
+  } catch (error) {
+    if (
+      isMissingTableError(error, "share_negotiations") ||
+      isMissingTableError(error, "share_allocations")
+    ) {
+      shareTablesMissing = true;
+      return { negotiations: [], allocations: [] };
+    }
+    throw error;
+  }
+}
+
 async function fetchRichBoard(status) {
   const [
     instanceRows,
@@ -2504,6 +2904,7 @@ async function fetchRichBoard(status) {
     completionRows,
     metaRow,
     nextAdjustments,
+    shareBoard,
   ] = await Promise.all([
     supabaseRequest("task_instances?select=*&order=created_at.desc"),
     supabaseRequest("task_templates?select=*&order=created_at.desc"),
@@ -2511,16 +2912,26 @@ async function fetchRichBoard(status) {
     supabaseRequest("completion_events?select=*&order=completed_at.desc"),
     fetchHouseholdMetaRich(),
     fetchPointsAdjustmentsRich(),
+    fetchShareBoardRich(),
   ]);
+  shareNegotiations = shareBoard.negotiations;
+  shareAllocations = shareBoard.allocations;
   let nextPeople = (peopleRows ?? [])
     .map((row) => toPersonView(row))
     .filter(Boolean);
   const nextTemplates = new Map(
     (templateRows ?? []).map((row) => [row.id, row]),
   );
+  const skipSharedPendingIds = new Set(
+    (shareNegotiations ?? [])
+      .filter((n) => n.status === "pending_agreement")
+      .map((n) => n.completionId)
+      .filter(Boolean),
+  );
   const pendingHeal = await healPendingApprovalsRich(
     completionRows ?? [],
     nextTemplates,
+    skipSharedPendingIds,
   );
   const boardCompletions = pendingHeal.completions;
 
@@ -3365,12 +3776,66 @@ async function scheduleNextRich(chore, completedAt) {
   });
 }
 
+async function createShareNegotiationRich({
+  negotiationId,
+  instanceId,
+  completionId,
+  proposerPersonId,
+  totalPoints,
+  participants,
+  now,
+}) {
+  const participantCount = participants.length;
+  await supabaseRequest("share_negotiations", {
+    method: "POST",
+    headers: { Prefer: "return=minimal" },
+    body: JSON.stringify({
+      id: negotiationId,
+      instance_id: instanceId,
+      completion_id: completionId,
+      proposer_person_id: proposerPersonId,
+      status: "pending_agreement",
+      total_points: totalPoints,
+      participant_count: participantCount,
+      disagree_count: 0,
+      round: 1,
+      created_at: now,
+      updated_at: now,
+    }),
+  });
+  await Promise.all(
+    participants.map((part) =>
+      supabaseRequest("share_allocations", {
+        method: "POST",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({
+          id: newId("salloc"),
+          negotiation_id: negotiationId,
+          person_id: part.personId,
+          share_percent: part.sharePercent,
+          points: null,
+          response: part.personId === proposerPersonId ? "agree" : null,
+          responded_at: part.personId === proposerPersonId ? now : null,
+          award_completion_id: null,
+          created_at: now,
+        }),
+      }),
+    ),
+  );
+}
+
 async function completeRich(chore, options = {}) {
   const proofFile = options.proofFile ?? null;
   const personId =
     options.personId || meSelect.value || chore.assigneePersonId || null;
   const actualMinutes = options.actualMinutes;
   const feltDifficulty = options.feltDifficulty;
+  const shareParticipants = options.shareParticipants ?? null;
+  const sharing =
+    Array.isArray(shareParticipants) && shareParticipants.length >= 2;
+  if (sharing && shareTablesMissing) {
+    throw new Error(shareSqlReminder());
+  }
   const now = new Date().toISOString();
   let proofPath = null;
   if (proofFile) {
@@ -3380,8 +3845,9 @@ async function completeRich(chore, options = {}) {
     ? people.find((p) => p.id === personId) || null
     : null;
   const completionId = newId("comp");
-  const awardNow = autoApproveOnComplete();
-  const award = awardNow ? awardPointsForChore(chore) : null;
+  const awardNow = autoApproveOnComplete() && !sharing;
+  const totalPoints = awardPointsForChore(chore);
+  const award = awardNow ? totalPoints : null;
   await supabaseRequest(
     `task_instances?id=eq.${encodeURIComponent(chore.id)}`,
     {
@@ -3400,28 +3866,55 @@ async function completeRich(chore, options = {}) {
       }),
     },
   );
-  await supabaseRequest("completion_events", {
-    method: "POST",
-    headers: { Prefer: "return=minimal" },
-    body: JSON.stringify({
-      id: completionId,
-      instance_id: chore.id,
-      template_id: chore.templateId ?? null,
-      person_id: personId,
-      completed_at: now,
-      actual_minutes: actualMinutes ?? null,
-      felt_difficulty: feltDifficulty ?? null,
-      proof_photo_path: proofPath,
-      proof_expires_at: proofPath ? proofExpiresAt(now) : null,
-      // Admin UI mode awards on Mark done so the weekly scoreboard updates
-      // immediately. Separate Approve remains for any legacy pending rows.
-      assessment_status: awardNow ? "approved" : "pending",
-      points_awarded: award,
-      assessed_by_person_id: awardNow ? personId : null,
-      assessed_at: awardNow ? now : null,
-      created_at: now,
-    }),
-  });
+  const completionBody = {
+    id: completionId,
+    instance_id: chore.id,
+    template_id: chore.templateId ?? null,
+    person_id: personId,
+    completed_at: now,
+    actual_minutes: actualMinutes ?? null,
+    felt_difficulty: feltDifficulty ?? null,
+    proof_photo_path: proofPath,
+    proof_expires_at: proofPath ? proofExpiresAt(now) : null,
+    // Shared splits stay pending until Agree consensus.
+    // Admin UI mode otherwise awards on Mark done immediately.
+    assessment_status: awardNow ? "approved" : "pending",
+    points_awarded: award,
+    assessed_by_person_id: awardNow ? personId : null,
+    assessed_at: awardNow ? now : null,
+    created_at: now,
+  };
+  try {
+    await supabaseRequest("completion_events", {
+      method: "POST",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({
+        ...completionBody,
+        share_of_completion_id: null,
+      }),
+    });
+  } catch (error) {
+    if (isMissingColumnError(error, "share_of_completion_id")) {
+      await supabaseRequest("completion_events", {
+        method: "POST",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify(completionBody),
+      });
+    } else {
+      throw error;
+    }
+  }
+  if (sharing) {
+    await createShareNegotiationRich({
+      negotiationId: newId("share"),
+      instanceId: chore.id,
+      completionId,
+      proposerPersonId: personId,
+      totalPoints,
+      participants: shareParticipants,
+      now,
+    });
+  }
   if (chore.templateId) {
     try {
       await supabaseRequest(
@@ -3463,6 +3956,519 @@ async function completeRich(chore, options = {}) {
   } catch {
     /* optional */
   }
+}
+
+async function awardAgreedShareRich(negotiation, allocations, now = new Date().toISOString()) {
+  const awarded = allocateSharePoints(
+    negotiation.totalPoints,
+    allocations.map((a) => ({
+      personId: a.personId,
+      sharePercent: a.sharePercent,
+    })),
+  );
+  const byPerson = new Map(awarded.map((a) => [a.personId, a.points]));
+  const primaryPoints = byPerson.get(negotiation.proposerPersonId) ?? 0;
+
+  await supabaseRequest(
+    `completion_events?id=eq.${encodeURIComponent(negotiation.completionId)}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({
+        assessment_status: "approved",
+        points_awarded: primaryPoints,
+        assessed_by_person_id: negotiation.proposerPersonId,
+        assessed_at: now,
+      }),
+    },
+  );
+
+  const primaryCompletion = (completions ?? []).find(
+    (c) => c.id === negotiation.completionId,
+  );
+  const completedAt =
+    primaryCompletion?.completed_at ??
+    primaryCompletion?.completedAt ??
+    now;
+  const templateId =
+    primaryCompletion?.template_id ??
+    primaryCompletion?.templateId ??
+    null;
+
+  for (const alloc of allocations) {
+    const points = byPerson.get(alloc.personId) ?? 0;
+    if (alloc.personId === negotiation.proposerPersonId) {
+      await supabaseRequest(
+        `share_allocations?id=eq.${encodeURIComponent(alloc.id)}`,
+        {
+          method: "PATCH",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify({
+            points,
+            response: "agree",
+            responded_at: alloc.respondedAt ?? now,
+            award_completion_id: negotiation.completionId,
+          }),
+        },
+      );
+      continue;
+    }
+    const siblingId = newId("comp");
+    const siblingBody = {
+      id: siblingId,
+      instance_id: negotiation.instanceId,
+      template_id: templateId,
+      person_id: alloc.personId,
+      completed_at: completedAt,
+      assessment_status: "approved",
+      points_awarded: points,
+      assessed_by_person_id: negotiation.proposerPersonId,
+      assessed_at: now,
+      created_at: now,
+      share_of_completion_id: negotiation.completionId,
+    };
+    try {
+      await supabaseRequest("completion_events", {
+        method: "POST",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify(siblingBody),
+      });
+    } catch (error) {
+      if (isMissingColumnError(error, "share_of_completion_id")) {
+        const { share_of_completion_id: _drop, ...rest } = siblingBody;
+        await supabaseRequest("completion_events", {
+          method: "POST",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify(rest),
+        });
+      } else {
+        throw error;
+      }
+    }
+    await supabaseRequest(
+      `share_allocations?id=eq.${encodeURIComponent(alloc.id)}`,
+      {
+        method: "PATCH",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({
+          points,
+          response: "agree",
+          responded_at: alloc.respondedAt ?? now,
+          award_completion_id: siblingId,
+        }),
+      },
+    );
+  }
+
+  await supabaseRequest(
+    `share_negotiations?id=eq.${encodeURIComponent(negotiation.id)}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({
+        status: "agreed",
+        updated_at: now,
+      }),
+    },
+  );
+}
+
+async function voidShareRich(negotiation, now = new Date().toISOString()) {
+  await supabaseRequest(
+    `completion_events?id=eq.${encodeURIComponent(negotiation.completionId)}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({
+        assessment_status: "approved",
+        points_awarded: 0,
+        assessed_by_person_id: negotiation.proposerPersonId,
+        assessed_at: now,
+      }),
+    },
+  );
+  await supabaseRequest(
+    `share_negotiations?id=eq.${encodeURIComponent(negotiation.id)}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({
+        status: "voided",
+        updated_at: now,
+      }),
+    },
+  );
+  const allocs = allocationsForNegotiation(negotiation.id);
+  await Promise.all(
+    allocs.map((alloc) =>
+      supabaseRequest(
+        `share_allocations?id=eq.${encodeURIComponent(alloc.id)}`,
+        {
+          method: "PATCH",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify({ points: 0 }),
+        },
+      ),
+    ),
+  );
+}
+
+async function agreeShareRich(negotiationId, personId) {
+  const negotiation = toShareNegotiationView(
+    (shareNegotiations ?? []).find((n) => n.id === negotiationId),
+  );
+  if (!negotiation || negotiation.status !== "pending_agreement") {
+    throw new Error("No open share to agree on.");
+  }
+  const allocs = allocationsForNegotiation(negotiationId);
+  const mine = allocs.find((a) => a.personId === personId);
+  if (!mine) throw new Error("You are not on this share.");
+  if (personId === negotiation.proposerPersonId) {
+    throw new Error("You proposed this split — waiting on others.");
+  }
+  const now = new Date().toISOString();
+  await supabaseRequest(
+    `share_allocations?id=eq.${encodeURIComponent(mine.id)}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({
+        response: "agree",
+        responded_at: now,
+      }),
+    },
+  );
+  const nextAllocs = allocs.map((a) =>
+    a.id === mine.id ? { ...a, response: "agree", respondedAt: now } : a,
+  );
+  const nonProposers = nextAllocs.filter(
+    (a) => a.personId !== negotiation.proposerPersonId,
+  );
+  const allAgreed = nonProposers.every((a) => a.response === "agree");
+  if (allAgreed) {
+    await awardAgreedShareRich(negotiation, nextAllocs, now);
+  }
+}
+
+async function disagreeShareRich(negotiationId, personId) {
+  const negotiation = toShareNegotiationView(
+    (shareNegotiations ?? []).find((n) => n.id === negotiationId),
+  );
+  if (!negotiation || negotiation.status !== "pending_agreement") {
+    throw new Error("No open share to disagree on.");
+  }
+  const allocs = allocationsForNegotiation(negotiationId);
+  const mine = allocs.find((a) => a.personId === personId);
+  if (!mine) throw new Error("You are not on this share.");
+  if (personId === negotiation.proposerPersonId) {
+    throw new Error("You proposed this split — wait for others, or propose a new one after a Disagree.");
+  }
+  if (mine.response === "disagree") {
+    throw new Error("You already disagreed this round. Propose a new split instead.");
+  }
+  const now = new Date().toISOString();
+  const nextDisagree = negotiation.disagreeCount + 1;
+  await supabaseRequest(
+    `share_allocations?id=eq.${encodeURIComponent(mine.id)}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({
+        response: "disagree",
+        responded_at: now,
+      }),
+    },
+  );
+  await supabaseRequest(
+    `share_negotiations?id=eq.${encodeURIComponent(negotiation.id)}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({
+        disagree_count: nextDisagree,
+        updated_at: now,
+      }),
+    },
+  );
+  if (nextDisagree > negotiation.participantCount) {
+    await voidShareRich(
+      { ...negotiation, disagreeCount: nextDisagree },
+      now,
+    );
+    return { voided: true, disagreeCount: nextDisagree };
+  }
+  return { voided: false, disagreeCount: nextDisagree };
+}
+
+function awardAgreedShareLocal(store, negotiation, allocations, now) {
+  const awarded = allocateSharePoints(
+    negotiation.totalPoints,
+    allocations.map((a) => ({
+      personId: a.personId,
+      sharePercent: a.sharePercent,
+    })),
+  );
+  const byPerson = new Map(awarded.map((a) => [a.personId, a.points]));
+  const primaryPoints = byPerson.get(negotiation.proposerPersonId) ?? 0;
+  const primaryIdx = store.completions.findIndex(
+    (c) => c.id === negotiation.completionId,
+  );
+  if (primaryIdx >= 0) {
+    store.completions[primaryIdx] = {
+      ...store.completions[primaryIdx],
+      assessmentStatus: "approved",
+      pointsAwarded: primaryPoints,
+      assessedByPersonId: negotiation.proposerPersonId,
+      assessedAt: now,
+    };
+  }
+  const primary = store.completions[primaryIdx] ?? {};
+  const nextAllocs = [];
+  for (const alloc of allocations) {
+    const points = byPerson.get(alloc.personId) ?? 0;
+    if (alloc.personId === negotiation.proposerPersonId) {
+      nextAllocs.push({
+        ...alloc,
+        points,
+        response: "agree",
+        respondedAt: alloc.respondedAt ?? now,
+        awardCompletionId: negotiation.completionId,
+      });
+      continue;
+    }
+    const siblingId = newId("comp");
+    store.completions.push({
+      id: siblingId,
+      instanceId: negotiation.instanceId,
+      templateId: primary.templateId ?? primary.template_id,
+      personId: alloc.personId,
+      completedAt: primary.completedAt ?? primary.completed_at ?? now,
+      assessmentStatus: "approved",
+      pointsAwarded: points,
+      assessedByPersonId: negotiation.proposerPersonId,
+      assessedAt: now,
+      shareOfCompletionId: negotiation.completionId,
+      createdAt: now,
+    });
+    nextAllocs.push({
+      ...alloc,
+      points,
+      response: "agree",
+      respondedAt: alloc.respondedAt ?? now,
+      awardCompletionId: siblingId,
+    });
+  }
+  store.shareAllocations = (store.shareAllocations ?? []).map((row) => {
+    const next = nextAllocs.find((a) => a.id === row.id);
+    return next ? { ...row, ...next } : row;
+  });
+  store.shareNegotiations = (store.shareNegotiations ?? []).map((row) =>
+    row.id === negotiation.id
+      ? { ...row, status: "agreed", updatedAt: now }
+      : row,
+  );
+}
+
+function voidShareLocal(store, negotiation, now) {
+  store.completions = (store.completions ?? []).map((row) =>
+    row.id === negotiation.completionId
+      ? {
+          ...row,
+          assessmentStatus: "approved",
+          pointsAwarded: 0,
+          assessedByPersonId: negotiation.proposerPersonId,
+          assessedAt: now,
+        }
+      : row,
+  );
+  store.shareNegotiations = (store.shareNegotiations ?? []).map((row) =>
+    row.id === negotiation.id
+      ? { ...row, status: "voided", updatedAt: now }
+      : row,
+  );
+  store.shareAllocations = (store.shareAllocations ?? []).map((row) =>
+    row.negotiationId === negotiation.id || row.negotiation_id === negotiation.id
+      ? { ...row, points: 0 }
+      : row,
+  );
+}
+
+async function agreeShareLocal(negotiationId, personId) {
+  const store = loadLocalV2();
+  const negotiation = toShareNegotiationView(
+    (store.shareNegotiations ?? []).find((n) => n.id === negotiationId),
+  );
+  if (!negotiation || negotiation.status !== "pending_agreement") {
+    throw new Error("No open share to agree on.");
+  }
+  const allocs = (store.shareAllocations ?? [])
+    .map(toShareAllocationView)
+    .filter((a) => a && a.negotiationId === negotiationId);
+  const mine = allocs.find((a) => a.personId === personId);
+  if (!mine) throw new Error("You are not on this share.");
+  if (personId === negotiation.proposerPersonId) {
+    throw new Error("You proposed this split — waiting on others.");
+  }
+  const now = new Date().toISOString();
+  const nextAllocs = allocs.map((a) =>
+    a.id === mine.id ? { ...a, response: "agree", respondedAt: now } : a,
+  );
+  store.shareAllocations = (store.shareAllocations ?? []).map((row) => {
+    const next = nextAllocs.find((a) => a.id === row.id);
+    return next ? { ...row, ...next } : row;
+  });
+  const nonProposers = nextAllocs.filter(
+    (a) => a.personId !== negotiation.proposerPersonId,
+  );
+  if (nonProposers.every((a) => a.response === "agree")) {
+    awardAgreedShareLocal(store, negotiation, nextAllocs, now);
+  }
+  saveLocalV2(store);
+}
+
+async function disagreeShareLocal(negotiationId, personId) {
+  const store = loadLocalV2();
+  const negotiation = toShareNegotiationView(
+    (store.shareNegotiations ?? []).find((n) => n.id === negotiationId),
+  );
+  if (!negotiation || negotiation.status !== "pending_agreement") {
+    throw new Error("No open share to disagree on.");
+  }
+  const allocs = (store.shareAllocations ?? [])
+    .map(toShareAllocationView)
+    .filter((a) => a && a.negotiationId === negotiationId);
+  const mine = allocs.find((a) => a.personId === personId);
+  if (!mine) throw new Error("You are not on this share.");
+  if (personId === negotiation.proposerPersonId) {
+    throw new Error("You proposed this split — wait for others, or propose a new one after a Disagree.");
+  }
+  if (mine.response === "disagree") {
+    throw new Error("You already disagreed this round. Propose a new split instead.");
+  }
+  const now = new Date().toISOString();
+  const nextDisagree = negotiation.disagreeCount + 1;
+  store.shareAllocations = (store.shareAllocations ?? []).map((row) =>
+    row.id === mine.id
+      ? { ...row, response: "disagree", respondedAt: now }
+      : row,
+  );
+  store.shareNegotiations = (store.shareNegotiations ?? []).map((row) =>
+    row.id === negotiation.id
+      ? { ...row, disagreeCount: nextDisagree, updatedAt: now }
+      : row,
+  );
+  if (nextDisagree > negotiation.participantCount) {
+    voidShareLocal(store, { ...negotiation, disagreeCount: nextDisagree }, now);
+    saveLocalV2(store);
+    return { voided: true, disagreeCount: nextDisagree };
+  }
+  saveLocalV2(store);
+  return { voided: false, disagreeCount: nextDisagree };
+}
+
+async function renegotiateShareLocal(negotiationId, participants) {
+  const store = loadLocalV2();
+  const negotiation = toShareNegotiationView(
+    (store.shareNegotiations ?? []).find((n) => n.id === negotiationId),
+  );
+  if (!negotiation || negotiation.status !== "pending_agreement") {
+    throw new Error("No open share to renegotiate.");
+  }
+  if (participants.length !== negotiation.participantCount) {
+    throw new Error("Keep the same participants; only change percentages.");
+  }
+  const existing = (store.shareAllocations ?? [])
+    .map(toShareAllocationView)
+    .filter((a) => a && a.negotiationId === negotiationId);
+  const existingIds = new Set(existing.map((a) => a.personId));
+  for (const part of participants) {
+    if (!existingIds.has(part.personId)) {
+      throw new Error("Participants must stay the same for a renegotiation.");
+    }
+  }
+  const now = new Date().toISOString();
+  const me = currentPerson();
+  const proposerId = me?.id || negotiation.proposerPersonId;
+  store.shareAllocations = (store.shareAllocations ?? []).map((row) => {
+    if ((row.negotiationId ?? row.negotiation_id) !== negotiationId) return row;
+    const next = participants.find(
+      (p) => p.personId === (row.personId ?? row.person_id),
+    );
+    if (!next) return row;
+    const personId = row.personId ?? row.person_id;
+    return {
+      ...row,
+      sharePercent: next.sharePercent,
+      points: null,
+      response: personId === proposerId ? "agree" : null,
+      respondedAt: personId === proposerId ? now : null,
+      awardCompletionId: null,
+    };
+  });
+  store.shareNegotiations = (store.shareNegotiations ?? []).map((row) =>
+    row.id === negotiation.id
+      ? {
+          ...row,
+          proposerPersonId: proposerId,
+          round: negotiation.round + 1,
+          updatedAt: now,
+        }
+      : row,
+  );
+  saveLocalV2(store);
+}
+
+async function renegotiateShareRich(negotiationId, participants) {
+  const negotiation = toShareNegotiationView(
+    (shareNegotiations ?? []).find((n) => n.id === negotiationId),
+  );
+  if (!negotiation || negotiation.status !== "pending_agreement") {
+    throw new Error("No open share to renegotiate.");
+  }
+  if (participants.length !== negotiation.participantCount) {
+    throw new Error("Keep the same participants; only change percentages.");
+  }
+  const existing = allocationsForNegotiation(negotiationId);
+  const existingIds = new Set(existing.map((a) => a.personId));
+  for (const part of participants) {
+    if (!existingIds.has(part.personId)) {
+      throw new Error("Participants must stay the same for a renegotiation.");
+    }
+  }
+  const now = new Date().toISOString();
+  const me = currentPerson();
+  const proposerId = me?.id || negotiation.proposerPersonId;
+  await Promise.all(
+    existing.map((alloc) => {
+      const next = participants.find((p) => p.personId === alloc.personId);
+      return supabaseRequest(
+        `share_allocations?id=eq.${encodeURIComponent(alloc.id)}`,
+        {
+          method: "PATCH",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify({
+            share_percent: next.sharePercent,
+            points: null,
+            response: alloc.personId === proposerId ? "agree" : null,
+            responded_at: alloc.personId === proposerId ? now : null,
+            award_completion_id: null,
+          }),
+        },
+      );
+    }),
+  );
+  await supabaseRequest(
+    `share_negotiations?id=eq.${encodeURIComponent(negotiation.id)}`,
+    {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({
+        proposer_person_id: proposerId,
+        round: negotiation.round + 1,
+        updated_at: now,
+      }),
+    },
+  );
 }
 
 async function assessRich(chore, decision) {
@@ -3549,6 +4555,8 @@ function emptyLocalV2() {
     templates: [],
     instances: [],
     completions: [],
+    shareNegotiations: [],
+    shareAllocations: [],
     pointsHistory: [],
     pointsAdjustments: [],
     householdMeta: {
@@ -3570,6 +4578,12 @@ function loadLocalV2() {
         templates: Array.isArray(parsed.templates) ? parsed.templates : [],
         instances: Array.isArray(parsed.instances) ? parsed.instances : [],
         completions: Array.isArray(parsed.completions) ? parsed.completions : [],
+        shareNegotiations: Array.isArray(parsed.shareNegotiations)
+          ? parsed.shareNegotiations.map(toShareNegotiationView).filter(Boolean)
+          : [],
+        shareAllocations: Array.isArray(parsed.shareAllocations)
+          ? parsed.shareAllocations.map(toShareAllocationView).filter(Boolean)
+          : [],
         pointsHistory: Array.isArray(parsed.pointsHistory)
           ? mapHistoryRows(parsed.pointsHistory)
           : [],
@@ -3840,12 +4854,26 @@ function applyLocalWeeklyPointsReset(store) {
 
 function listLocal(status) {
   let store = loadLocalV2();
+  shareNegotiations = (store.shareNegotiations ?? [])
+    .map((row) => toShareNegotiationView(row))
+    .filter(Boolean);
+  shareAllocations = (store.shareAllocations ?? [])
+    .map((row) => toShareAllocationView(row))
+    .filter(Boolean);
+  shareTablesMissing = false;
+  const skipSharedPendingIds = new Set(
+    shareNegotiations
+      .filter((n) => n.status === "pending_agreement")
+      .map((n) => n.completionId)
+      .filter(Boolean),
+  );
   const templateMapForHeal = new Map(
     (store.templates ?? []).map((t) => [t.id, t]),
   );
   const pendingPass = healPendingApprovalsInCompletions(
     store.completions ?? [],
     templateMapForHeal,
+    skipSharedPendingIds,
   );
   if (pendingPass.changed) {
     store = { ...store, completions: pendingPass.completions };
@@ -3886,6 +4914,12 @@ function listLocal(status) {
     ]),
   );
   completions = store.completions;
+  shareNegotiations = (store.shareNegotiations ?? [])
+    .map((row) => toShareNegotiationView(row))
+    .filter(Boolean);
+  shareAllocations = (store.shareAllocations ?? [])
+    .map((row) => toShareAllocationView(row))
+    .filter(Boolean);
   pointsAdjustments = mapAdjustmentRows(store.pointsAdjustments ?? []);
   pointsHistory = mapHistoryRows(store.pointsHistory ?? []);
   lastPointsResetAt = store.householdMeta?.lastPointsResetAt ?? null;
@@ -4948,6 +5982,183 @@ function render() {
   }
 }
 
+function formatShareSplitSummary(negotiation, allocations) {
+  const parts = allocations.map((alloc) => {
+    const person = people.find((p) => p.id === alloc.personId);
+    const name = person?.displayName || "Someone";
+    const response =
+      alloc.response === "agree"
+        ? "✓"
+        : alloc.response === "disagree"
+          ? "✗"
+          : "…";
+    return `${name} ${alloc.sharePercent}% ${response}`;
+  });
+  return parts.join(" · ");
+}
+
+function openShareRenegotiateDialog(negotiationId) {
+  const negotiation = toShareNegotiationView(
+    (shareNegotiations ?? []).find((n) => n.id === negotiationId),
+  );
+  if (!negotiation) return;
+  const allocs = allocationsForNegotiation(negotiationId);
+  const me = currentPerson();
+  const proposerId = me?.id || negotiation.proposerPersonId;
+  pendingRenegotiateNegotiationId = negotiationId;
+  const percentsByPerson = new Map(
+    allocs.map((a) => [a.personId, a.sharePercent]),
+  );
+  renderSharePeoplePicker(shareRenegotiatePeople, {
+    proposerPersonId: proposerId,
+    selectedIds: new Set(allocs.map((a) => a.personId)),
+    percentsByPerson,
+    lockProposer: false,
+    statusEl: shareRenegotiateStatus,
+    proposerLabel: "proposing",
+  });
+  // Keep the same participants; only percentages may change.
+  for (const row of [
+    ...(shareRenegotiatePeople?.querySelectorAll(".share-person-row") ?? []),
+  ]) {
+    const checkbox = row.querySelector('input[type="checkbox"]');
+    const personId = checkbox?.value || row.dataset.personId;
+    if (!allocs.some((a) => a.personId === personId)) {
+      row.remove();
+      continue;
+    }
+    if (checkbox) {
+      checkbox.checked = true;
+      checkbox.disabled = true;
+    }
+    const percent = row.querySelector('input[type="number"]');
+    if (percent) percent.disabled = false;
+  }
+  if (shareRenegotiateStatus) {
+    shareRenegotiateStatus.textContent = `Round ${negotiation.round + 1} · disagrees ${negotiation.disagreeCount}/${negotiation.participantCount}`;
+  }
+  if (typeof shareRenegotiateDialog?.showModal === "function") {
+    shareRenegotiateDialog.showModal();
+  }
+}
+
+function openShareDisagreeDialog(negotiationId) {
+  const negotiation = toShareNegotiationView(
+    (shareNegotiations ?? []).find((n) => n.id === negotiationId),
+  );
+  if (!negotiation) return;
+  pendingDisagreeNegotiationId = negotiationId;
+  const next = negotiation.disagreeCount + 1;
+  if (shareDisagreeWarning) {
+    shareDisagreeWarning.textContent =
+      next > negotiation.participantCount
+        ? `This Disagree would be #${next} with ${negotiation.participantCount} participants — more Disagrees than participants voids the share (0 points for everyone).`
+        : `Disagree clicks so far: ${negotiation.disagreeCount}. Participants: ${negotiation.participantCount}. If Disagrees go above ${negotiation.participantCount}, nobody gets points.`;
+  }
+  if (typeof shareDisagreeDialog?.showModal === "function") {
+    shareDisagreeDialog.showModal();
+  }
+}
+
+function appendShareBanner(container, chore) {
+  const negotiation =
+    negotiationForInstance(chore.id) ||
+    (chore.shareNegotiationId
+      ? toShareNegotiationView(
+          (shareNegotiations ?? []).find((n) => n.id === chore.shareNegotiationId),
+        )
+      : null);
+  if (!negotiation) return;
+  const allocs = allocationsForNegotiation(negotiation.id);
+  const me = currentPerson();
+  const banner = document.createElement("div");
+  banner.className = "share-banner";
+  if (negotiation.status === "voided") banner.classList.add("is-void");
+  if (negotiation.status === "pending_agreement") banner.classList.add("is-warning");
+
+  const title = document.createElement("p");
+  title.className = "share-banner-title";
+  title.textContent =
+    negotiation.status === "agreed"
+      ? "Shared points agreed"
+      : negotiation.status === "voided"
+        ? "Shared points voided"
+        : "Shared points — waiting for Agree";
+
+  const body = document.createElement("p");
+  body.className = "share-banner-body";
+  const proposer = people.find((p) => p.id === negotiation.proposerPersonId);
+  body.textContent = [
+    `${negotiation.totalPoints} pt${negotiation.totalPoints === 1 ? "" : "s"} · ${formatShareSplitSummary(negotiation, allocs)}`,
+    `Proposed by ${proposer?.displayName || "someone"} · round ${negotiation.round}`,
+    negotiation.status === "pending_agreement"
+      ? `Disagrees ${negotiation.disagreeCount} / void above ${negotiation.participantCount}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(". ");
+
+  banner.append(title, body);
+
+  if (negotiation.status === "pending_agreement" && me?.id) {
+    const mine = allocs.find((a) => a.personId === me.id);
+    const actions = document.createElement("div");
+    actions.className = "share-banner-actions";
+    const isProposer = me.id === negotiation.proposerPersonId;
+    const needsResponse =
+      mine && !isProposer && mine.response !== "agree" && mine.response !== "disagree";
+    const anyDisagree = allocs.some((a) => a.response === "disagree");
+
+    if (needsResponse) {
+      const agreeBtn = document.createElement("button");
+      agreeBtn.type = "button";
+      agreeBtn.className = "primary";
+      agreeBtn.textContent = "Agree";
+      agreeBtn.addEventListener("click", () => {
+        void (async () => {
+          try {
+            if (backend === "supabase-rich") {
+              await agreeShareRich(negotiation.id, me.id);
+            } else if (backend === "local") {
+              await agreeShareLocal(negotiation.id, me.id);
+            } else {
+              throw new Error("Share Agree needs rich schema or local mode.");
+            }
+            closeTaskCard();
+            setStatus("Agreed.");
+            await loadChores({ quiet: true });
+          } catch (error) {
+            setStatus(error.message);
+          }
+        })();
+      });
+      const disagreeBtn = document.createElement("button");
+      disagreeBtn.type = "button";
+      disagreeBtn.className = "ghost";
+      disagreeBtn.textContent = "Disagree";
+      disagreeBtn.addEventListener("click", () => {
+        openShareDisagreeDialog(negotiation.id);
+      });
+      actions.append(agreeBtn, disagreeBtn);
+    }
+
+    if (mine && (isProposer || anyDisagree || mine.response === "disagree")) {
+      const redo = document.createElement("button");
+      redo.type = "button";
+      redo.className = "ghost";
+      redo.textContent = "Propose new split";
+      redo.addEventListener("click", () => {
+        openShareRenegotiateDialog(negotiation.id);
+      });
+      actions.append(redo);
+    }
+
+    if (actions.childNodes.length > 0) banner.append(actions);
+  }
+
+  container.append(banner);
+}
+
 function buildTaskMeta(chore) {
   const meta = document.createElement("div");
   meta.className = "chore-meta";
@@ -4993,7 +6204,22 @@ function buildTaskMeta(chore) {
     waiting.textContent = when ? `Resting until ${when}` : "Resting";
     meta.append(waiting);
   }
-  if (done && chore.assessmentStatus === "pending") {
+  if (done && chore.shareStatus === "pending_agreement") {
+    const sharePending = document.createElement("span");
+    sharePending.className = "meta-pill is-pending";
+    sharePending.textContent = "Share pending";
+    meta.append(sharePending);
+  } else if (done && chore.shareStatus === "agreed") {
+    const shareOk = document.createElement("span");
+    shareOk.className = "meta-pill is-approved";
+    shareOk.textContent = "Share agreed";
+    meta.append(shareOk);
+  } else if (done && chore.shareStatus === "voided") {
+    const shareVoid = document.createElement("span");
+    shareVoid.className = "meta-pill is-pending";
+    shareVoid.textContent = "Share voided";
+    meta.append(shareVoid);
+  } else if (done && chore.assessmentStatus === "pending") {
     const pending = document.createElement("span");
     pending.className = "meta-pill is-pending";
     pending.textContent = "Pending assessment";
@@ -5035,6 +6261,8 @@ function openTaskCard(chore) {
   const meta = buildTaskMeta(chore);
   if (meta.childNodes.length > 0) taskCardBody.append(meta);
 
+  appendShareBanner(taskCardBody, chore);
+
   if (chore.description) {
     const desc = document.createElement("p");
     desc.className = "chore-description";
@@ -5069,7 +6297,7 @@ function openTaskCard(chore) {
     taskCardBody.append(figure);
   }
 
-  // Footer: secondary on the left (Edit / Reject), primary on the right (Mark done / Reopen / Approve).
+  // Footer: secondary on the left (Edit / Reject / Share), primary on the right (Mark done / Reopen / Approve).
   // "I'll do it" was removed — open tasks use Mark done only.
   if (backend === "supabase-rich" || backend === "local" || backend === "supabase") {
     const edit = document.createElement("button");
@@ -5084,8 +6312,27 @@ function openTaskCard(chore) {
   }
 
   if (
+    !done &&
+    chore.instanceStatus !== "waiting" &&
+    (backend === "supabase-rich" || backend === "local")
+  ) {
+    const shareBtn = document.createElement("button");
+    shareBtn.type = "button";
+    shareBtn.className = "ghost";
+    shareBtn.textContent = "Share";
+    shareBtn.disabled = shareTablesMissing && backend === "supabase-rich";
+    shareBtn.title = shareTablesMissing ? shareSqlReminder() : "Share points on Mark done";
+    shareBtn.addEventListener("click", () => {
+      closeTaskCard();
+      openMarkDoneDialog(chore, { share: true });
+    });
+    actionsLeft.append(shareBtn);
+  }
+
+  if (
     done &&
     chore.assessmentStatus === "pending" &&
+    !chore.shareStatus &&
     chore.completionId &&
     isAdmin() &&
     (backend === "supabase-rich" || backend === "local")
@@ -6131,16 +7378,26 @@ function onCheckClick(chore) {
   openMarkDoneDialog(chore);
 }
 
-function openMarkDoneDialog(chore) {
+function openMarkDoneDialog(chore, { share = false } = {}) {
   pendingComplete = chore;
   completeTitleEl.textContent = chore.title;
   fillCompletePersonSelect();
   if (chore.assigneePersonId && people.some((p) => p.id === chore.assigneePersonId)) {
     completePersonSelect.value = chore.assigneePersonId;
+  } else if (meSelect?.value) {
+    completePersonSelect.value = meSelect.value;
   }
   completeMinutesInput.value = "";
   completeDifficultyInput.value = "";
   resetProofCameraUi();
+  if (shareEnabledInput) {
+    shareEnabledInput.checked = Boolean(share);
+    shareEnabledInput.disabled = shareTablesMissing;
+  }
+  syncShareCompleteFields();
+  if (shareTablesMissing && shareSplitStatus) {
+    shareSplitStatus.textContent = shareSqlReminder();
+  }
   if (typeof completeDialog.showModal === "function") {
     completeDialog.showModal();
   } else {
@@ -6183,6 +7440,9 @@ async function finishComplete(chore, options = {}) {
   const personId = options.personId || null;
   const actualMinutes = options.actualMinutes;
   const feltDifficulty = options.feltDifficulty;
+  const shareParticipants = options.shareParticipants ?? null;
+  const sharing =
+    Array.isArray(shareParticipants) && shareParticipants.length >= 2;
   try {
     if (personId) {
       meSelect.value = personId;
@@ -6195,6 +7455,7 @@ async function finishComplete(chore, options = {}) {
         personId,
         actualMinutes,
         feltDifficulty,
+        shareParticipants,
       });
     } else if (backend === "supabase") {
       const person = people.find((p) => p.id === personId);
@@ -6231,18 +7492,18 @@ async function finishComplete(chore, options = {}) {
       if (proofFile) {
         proofPath = await fileToDataUrl(proofFile);
       }
-      const awardNow = autoApproveOnComplete();
+      const awardNow = autoApproveOnComplete() && !sharing;
       const template = store.templates.find((t) => t.id === chore.templateId);
-      const award = awardNow
-        ? Math.max(
-            0,
-            Math.floor(
-              Number(template?.points ?? chore.points ?? DEFAULT_TASK_POINTS),
-            ),
-          )
-        : undefined;
+      const totalPoints = Math.max(
+        0,
+        Math.floor(
+          Number(template?.points ?? chore.points ?? DEFAULT_TASK_POINTS),
+        ),
+      );
+      const award = awardNow ? totalPoints : undefined;
+      const completionId = newId("comp");
       store.completions.push({
-        id: newId("comp"),
+        id: completionId,
         instanceId: chore.id,
         templateId: chore.templateId,
         personId: personId || undefined,
@@ -6261,6 +7522,39 @@ async function finishComplete(chore, options = {}) {
           : {}),
         createdAt: now,
       });
+      if (sharing) {
+        const negotiationId = newId("share");
+        store.shareNegotiations = [
+          ...(store.shareNegotiations ?? []),
+          {
+            id: negotiationId,
+            instanceId: chore.id,
+            completionId,
+            proposerPersonId: personId,
+            status: "pending_agreement",
+            totalPoints,
+            participantCount: shareParticipants.length,
+            disagreeCount: 0,
+            round: 1,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ];
+        store.shareAllocations = [
+          ...(store.shareAllocations ?? []),
+          ...shareParticipants.map((part) => ({
+            id: newId("salloc"),
+            negotiationId,
+            personId: part.personId,
+            sharePercent: part.sharePercent,
+            points: null,
+            response: part.personId === personId ? "agree" : null,
+            respondedAt: part.personId === personId ? now : null,
+            awardCompletionId: null,
+            createdAt: now,
+          })),
+        ];
+      }
       if (chore.templateId) {
         store.instances = store.instances.map((row) => {
           const templateId = row.templateId ?? row.template_id;
@@ -6308,16 +7602,18 @@ async function finishComplete(chore, options = {}) {
     // Drop optimistic create pin so quiet reload cannot re-inject the
     // pre-complete open row (fingerprint would match and skip re-render).
     recentCreates.delete(String(chore.id));
-    const awarded = autoApproveOnComplete();
+    const awarded = autoApproveOnComplete() && !sharing;
     const pts = awarded ? awardPointsForChore(chore) : 0;
     setStatus(
-      awarded
-        ? proofFile
-          ? `Marked done (+${pts} pts, proof ~${PROOF_TTL_DAYS} days).`
-          : `Marked done — +${pts} pts on this week’s scoreboard.`
-        : proofFile
-          ? `Marked done (proof kept ~${PROOF_TTL_DAYS} days). Pending assessment.`
-          : "Marked done. Pending assessment.",
+      sharing
+        ? "Marked done — shared points wait until everyone Agrees."
+        : awarded
+          ? proofFile
+            ? `Marked done (+${pts} pts, proof ~${PROOF_TTL_DAYS} days).`
+            : `Marked done — +${pts} pts on this week’s scoreboard.`
+          : proofFile
+            ? `Marked done (proof kept ~${PROOF_TTL_DAYS} days). Pending assessment.`
+            : "Marked done. Pending assessment.",
     );
     await loadChores({ quiet: true });
   } catch (error) {
@@ -6351,6 +7647,23 @@ document.querySelector("#complete-confirm")?.addEventListener("click", () => {
     setStatus("Add a person under People first.");
     return;
   }
+  let shareParticipants = null;
+  if (shareEnabledInput?.checked) {
+    if (shareTablesMissing && backend === "supabase-rich") {
+      setStatus(shareSqlReminder());
+      return;
+    }
+    const draft = normalizeShareDraft(
+      readSharePeopleDraft(sharePeopleList, personId),
+      personId,
+    );
+    if (!draft.ok) {
+      setStatus(draft.error);
+      if (shareSplitStatus) shareSplitStatus.textContent = draft.error;
+      return;
+    }
+    shareParticipants = draft.participants;
+  }
   const chore = pendingComplete;
   const file = proofCapturedFile || proofPhotoInput.files?.[0] || null;
   const minutesRaw = completeMinutesInput.value.trim();
@@ -6365,13 +7678,105 @@ document.querySelector("#complete-confirm")?.addEventListener("click", () => {
     personId,
     actualMinutes,
     feltDifficulty,
+    shareParticipants,
   });
 });
 
 document.querySelector("#complete-cancel")?.addEventListener("click", () => {
   pendingComplete = null;
+  if (shareEnabledInput) shareEnabledInput.checked = false;
   stopProofCamera();
   completeDialog.close();
+});
+
+shareEnabledInput?.addEventListener("change", () => {
+  syncShareCompleteFields();
+});
+
+completePersonSelect?.addEventListener("change", () => {
+  if (shareEnabledInput?.checked) syncShareCompleteFields();
+});
+
+document.querySelector("#share-renegotiate-cancel")?.addEventListener("click", () => {
+  pendingRenegotiateNegotiationId = null;
+  shareRenegotiateDialog?.close();
+});
+
+document.querySelector("#share-renegotiate-save")?.addEventListener("click", () => {
+  void (async () => {
+    const negotiationId = pendingRenegotiateNegotiationId;
+    if (!negotiationId) return;
+    const negotiation = toShareNegotiationView(
+      (shareNegotiations ?? []).find((n) => n.id === negotiationId),
+    );
+    const me = currentPerson();
+    const proposerId = me?.id || negotiation?.proposerPersonId;
+    const draft = normalizeShareDraft(
+      readSharePeopleDraft(shareRenegotiatePeople, proposerId),
+      proposerId,
+    );
+    if (!draft.ok) {
+      if (shareRenegotiateStatus) shareRenegotiateStatus.textContent = draft.error;
+      setStatus(draft.error);
+      return;
+    }
+    try {
+      if (backend === "supabase-rich") {
+        await renegotiateShareRich(negotiationId, draft.participants);
+      } else if (backend === "local") {
+        await renegotiateShareLocal(negotiationId, draft.participants);
+      } else {
+        throw new Error("Share renegotiation needs rich schema or local mode.");
+      }
+      pendingRenegotiateNegotiationId = null;
+      shareRenegotiateDialog?.close();
+      closeTaskCard();
+      setStatus("New split proposed — waiting for Agree.");
+      await loadChores({ quiet: true });
+    } catch (error) {
+      setStatus(error.message);
+      if (shareRenegotiateStatus) {
+        shareRenegotiateStatus.textContent = error.message;
+      }
+    }
+  })();
+});
+
+document.querySelector("#share-disagree-cancel")?.addEventListener("click", () => {
+  pendingDisagreeNegotiationId = null;
+  shareDisagreeDialog?.close();
+});
+
+document.querySelector("#share-disagree-confirm")?.addEventListener("click", () => {
+  void (async () => {
+    const negotiationId = pendingDisagreeNegotiationId;
+    const me = currentPerson();
+    if (!negotiationId || !me?.id) {
+      setStatus("Set “I am” before Disagree.");
+      return;
+    }
+    try {
+      let result;
+      if (backend === "supabase-rich") {
+        result = await disagreeShareRich(negotiationId, me.id);
+      } else if (backend === "local") {
+        result = await disagreeShareLocal(negotiationId, me.id);
+      } else {
+        throw new Error("Share Disagree needs rich schema or local mode.");
+      }
+      pendingDisagreeNegotiationId = null;
+      shareDisagreeDialog?.close();
+      closeTaskCard();
+      setStatus(
+        result.voided
+          ? "Too many Disagrees — shared points voided (0 for everyone)."
+          : `Disagreed (${result.disagreeCount}). Propose a new split.`,
+      );
+      await loadChores({ quiet: true });
+    } catch (error) {
+      setStatus(error.message);
+    }
+  })();
 });
 
 completeDialog.addEventListener("close", () => {

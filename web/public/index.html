@@ -24,7 +24,7 @@
       href="https://fonts.googleapis.com/css2?family=Figtree:wght@500;600;700&family=Fraunces:opsz,wght@9..144,600;9..144,700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./styles.css?v=20261130a" />
+    <link rel="stylesheet" href="./styles.css?v=20261201a" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -301,8 +301,24 @@
           <option value="hard">Hard</option>
         </select>
 
-        <p class="field-hint">
+        <div class="share-complete-block" id="share-complete-block">
+          <label class="share-toggle">
+            <input type="checkbox" id="share-enabled" name="shareEnabled" />
+            <span>Share points with others</span>
+          </label>
+          <div id="share-split-fields" class="share-split-fields hidden">
+            <p class="field-hint">
+              Pick at least one other person. Percents must total 100%. You propose;
+              others Agree or Disagree after Done.
+            </p>
+            <div id="share-people-list" class="share-people-list"></div>
+            <p id="share-split-status" class="field-hint" role="status"></p>
+          </div>
+        </div>
+
+        <p class="field-hint" id="complete-points-hint">
           In admin mode, Done adds the task’s points to this week’s scoreboard right away.
+          Shared tasks wait for agreement first.
         </p>
         <div class="sheet-actions">
           <button type="button" id="complete-cancel" class="ghost">Cancel</button>
@@ -311,6 +327,35 @@
           </button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="share-renegotiate-dialog" class="sheet">
+      <form method="dialog" id="share-renegotiate-form" class="sheet-body">
+        <h2 class="sheet-title">Propose new split</h2>
+        <p id="share-renegotiate-subtitle" class="sheet-subtitle">
+          Set percentages that total 100%, then others Agree or Disagree again.
+        </p>
+        <div id="share-renegotiate-people" class="share-people-list"></div>
+        <p id="share-renegotiate-status" class="field-hint" role="status"></p>
+        <div class="sheet-actions">
+          <button type="button" id="share-renegotiate-cancel" class="ghost">Cancel</button>
+          <button type="button" id="share-renegotiate-save" class="primary">Propose</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="share-disagree-dialog" class="sheet">
+      <div class="sheet-body">
+        <h2 class="sheet-title">Disagree?</h2>
+        <p class="sheet-subtitle share-disagree-warning" id="share-disagree-warning">
+          If there are more Disagree clicks than participants on this share, nobody
+          gets any points for it.
+        </p>
+        <div class="sheet-actions">
+          <button type="button" id="share-disagree-cancel" class="ghost">Cancel</button>
+          <button type="button" id="share-disagree-confirm" class="danger">Disagree</button>
+        </div>
+      </div>
     </dialog>
 
     <dialog id="edit-dialog" class="sheet">
@@ -419,7 +464,7 @@
       </div>
     </dialog>
 
-    <script src="./config.js?v=20261130a"></script>
-    <script src="./app.js?v=20261130a" type="module"></script>
+    <script src="./config.js?v=20261201a"></script>
+    <script src="./app.js?v=20261201a" type="module"></script>
   </body>
 </html>

@@ -28,6 +28,7 @@ This creates / updates:
 | `public.household_meta` | Household timezone + **`last_points_reset_at`** (weekly scoreboard cursor) |
 | `public.points_history` | Closed-week scoreboard snapshots (person totals + period label) |
 | `public.points_adjustments` | Signed admin corrections (add/remove) counted on this week’s scoreboard |
+| `public.share_negotiations` / `share_allocations` | Shared completion point splits + Agree/Disagree consensus |
 | Storage bucket `chore-photos` | Reference (durable) + proof (TTL) images |
 
 **Re-run this SQL on School Compass** whenever schema columns change (safe to
@@ -39,6 +40,7 @@ Also present: `task_instances.complete_by`;
 `assessed_at` on completion events; `people.color`.
 
 Paste-only slice for adjustments: [`supabase/points-adjustments.sql`](supabase/points-adjustments.sql).
+Paste-only slice for shared splits: [`supabase/share-split.sql`](supabase/share-split.sql).
 
 **Scoreboard model:** current points = sum of approved `points_awarded` with
 award time ≥ `last_points_reset_at`, plus sum of signed `points_adjustments.points`

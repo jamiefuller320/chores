@@ -103,6 +103,32 @@ const shareRenegotiatePeople = document.querySelector("#share-renegotiate-people
 const shareRenegotiateStatus = document.querySelector("#share-renegotiate-status");
 const shareDisagreeDialog = document.querySelector("#share-disagree-dialog");
 const shareDisagreeWarning = document.querySelector("#share-disagree-warning");
+const loginScreen = document.querySelector("#login-screen");
+const loginPeopleEl = document.querySelector("#login-people");
+const loginIntroEl = document.querySelector("#login-intro");
+const loginForm = document.querySelector("#login-form");
+const loginSelectedName = document.querySelector("#login-selected-name");
+const loginSelectedDot = document.querySelector("#login-selected-dot");
+const loginUsernameInput = document.querySelector("#login-username");
+const loginPasswordInput = document.querySelector("#login-password");
+const loginStatusEl = document.querySelector("#login-status");
+const loginSubmitBtn = document.querySelector("#login-submit");
+const accountBar = document.querySelector("#account-bar");
+const accountNameEl = document.querySelector("#account-name");
+const passwordNudge = document.querySelector("#password-nudge");
+const accountDialog = document.querySelector("#account-dialog");
+const accountForm = document.querySelector("#account-form");
+const accountSubtitle = document.querySelector("#account-subtitle");
+const accountUsernameInput = document.querySelector("#account-username");
+const accountCurrentInput = document.querySelector("#account-current");
+const accountNewInput = document.querySelector("#account-new");
+const accountConfirmInput = document.querySelector("#account-confirm");
+const accountStatusEl = document.querySelector("#account-status");
+const resetPasswordDialog = document.querySelector("#reset-password-dialog");
+const resetPasswordForm = document.querySelector("#reset-password-form");
+const resetPasswordTitle = document.querySelector("#reset-password-title");
+const resetPasswordValue = document.querySelector("#reset-password-value");
+const resetPasswordStatus = document.querySelector("#reset-password-status");
 
 /** Base URL for this deploy (works on GitHub project Pages under /chores/). */
 const BASE = new URL("./", import.meta.url);
@@ -113,6 +139,10 @@ const ME_KEY = "chores.me.personId";
 const SWR_CACHE_KEY = "chores.swr.v1";
 /** Local colour picks kept when people.color is not migrated yet. */
 const COLOR_OVERRIDES_KEY = "chores.people.colorOverrides.v1";
+/** Signed-in account on this device: { token, personId, displayName, role, color, mustChangePassword }. */
+const SESSION_KEY = "chores.session.v1";
+/** Set once Supabase answers the accounts RPCs, so offline loads still require a login. */
+const ACCOUNTS_SEEN_KEY = "chores.accounts.enabled";
 const CONFIG = window.CHORES_CONFIG ?? {};
 const PROOF_TTL_DAYS = 7;
 const PHOTO_BUCKET = "chore-photos";
@@ -340,6 +370,21 @@ let proofCapturedFile = null;
 let sharedCameraResolve = null;
 /** @type {File | null} */
 let sharedCapturedFile = null;
+/** True when supabase/accounts.sql is installed: logins + session-scoped RLS. */
+let accountsEnabled = false;
+/** @type {{token: string, personId: string, displayName: string, role: string, color?: string | null, mustChangePassword: boolean} | null} */
+let session = readSession();
+/** @type {Array<{id: string, display_name: string, role: string, color?: string | null}>} */
+let loginPeople = [];
+/** @type {string | null} */
+let loginSelectedId = null;
+/** @type {((value: void) => void) | null} */
+let loginResolve = null;
+/** @type {Map<string, {mustChangePassword: boolean, lockedUntil: string | null, lastLoginAt: string | null}>} */
+let accountStatusById = new Map();
+/** @type {string | null} */
+let resetPasswordPersonId = null;
+let sessionLostHandling = false;
 
 const checkIcon = `
   <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
@@ -773,9 +818,56 @@ function syncIdentityBackground() {
 }
 
 function isAdmin() {
-  // Full admin UI for now; later gate on parent login / Auth.
+  // With accounts installed the signed-in parent is the admin; before the SQL
+  // is pasted the shared-device admin UI stays as it was.
+  if (accountsEnabled) return isAdminRole(session?.role);
   if (ADMIN_UI_MODE) return true;
   return isAdminRole(currentPerson()?.role);
+}
+
+/** Child / other sessions: Mark done only (server enforces the same). */
+function isRestrictedSession() {
+  return accountsEnabled && Boolean(session) && !isAdminRole(session.role);
+}
+
+/**
+ * Household upkeep writes (weekly reset, pocket-money credit, healing
+ * approvals, spawning missing cycles) need parent rights under accounts.
+ */
+function canMaintainHousehold() {
+  return !accountsEnabled || isAdmin();
+}
+
+function readSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (!parsed?.token || !parsed?.personId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(next) {
+  session = next;
+  if (next) {
+    localStorage.setItem(SESSION_KEY, JSON.stringify(next));
+  } else {
+    localStorage.removeItem(SESSION_KEY);
+  }
+}
+
+function sessionFromRpc(token, result) {
+  const person = result?.person ?? {};
+  return {
+    token,
+    personId: String(person.id),
+    displayName: person.display_name ?? "Someone",
+    role: person.role ?? "child",
+    color: person.color ?? null,
+    mustChangePassword: Boolean(result?.must_change_password),
+  };
 }
 
 function isAgentTestJunkTitle(title) {
@@ -1800,7 +1892,7 @@ function paintRecurrenceFields(uiKind, {
 
 function syncComposerAdminUi({ applyDefaultInterval = false } = {}) {
   pointsFields.classList.remove("hidden");
-  adminHint.classList.toggle("hidden", !ADMIN_UI_MODE && !isAdmin());
+  syncAccountUi();
   paintRecurrenceFields(kindInput.value, {
     intervalInput: recurrenceIntervalInput,
     unitInput: recurrenceUnitInput,
@@ -1834,8 +1926,16 @@ function supabaseHeaders(extra = {}) {
     apikey: key,
     Authorization: `Bearer ${key}`,
     "Content-Type": "application/json",
+    ...(session?.token ? { "x-chores-session": session.token } : {}),
     ...extra,
   };
+}
+
+async function supabaseRpc(fn, args = {}) {
+  return supabaseRequest(`rpc/${fn}`, {
+    method: "POST",
+    body: JSON.stringify(args),
+  });
 }
 
 function storagePublicUrl(path) {
@@ -1885,6 +1985,7 @@ async function uploadPhoto(file, folder) {
       Authorization: `Bearer ${key}`,
       "Content-Type": file.type || "image/jpeg",
       "x-upsert": "true",
+      ...(session?.token ? { "x-chores-session": session.token } : {}),
     },
     body: file,
   });
@@ -2244,6 +2345,8 @@ async function healPendingApprovalsRich(
     skipCompletionIds,
   );
   if (!changed) return { completions: completionRows ?? [], changed: false };
+  // Child devices show the healed totals; a parent device persists them.
+  if (!canMaintainHousehold()) return { completions, changed: true };
   const now = new Date().toISOString();
   await Promise.all(
     completions
@@ -2339,6 +2442,7 @@ function planMissingRecurringCycles(instanceRows, templateMap) {
 }
 
 async function ensureMissingRecurringCyclesRich(instanceRows, templateMap) {
+  if (!canMaintainHousehold()) return false;
   const plans = planMissingRecurringCycles(instanceRows, templateMap);
   if (plans.length === 0) return false;
   const now = new Date().toISOString();
@@ -2672,6 +2776,18 @@ async function maybeWeeklyPointsResetRich(
   const lastReset = metaRow.last_points_reset_at ?? null;
   const periodLabel = periodLabelForWeekEnding(weekStartIso, householdTimezone);
 
+  if (!canMaintainHousehold()) {
+    // Child sessions cannot write history / pocket money: show this week's
+    // board now and let the next parent load roll the week over.
+    const lastMs = lastReset ? Date.parse(lastReset) : NaN;
+    const behind = !lastReset || Number.isNaN(lastMs) || lastMs < Date.parse(weekStartIso);
+    return {
+      lastResetAt: behind ? weekStartIso : lastReset,
+      history: await fetchPointsHistoryRich(),
+      people: peopleList,
+    };
+  }
+
   if (!lastReset) {
     const thisWeek = new Map(
       computeScoreboard(
@@ -2813,6 +2929,7 @@ async function healCompletedStillOpenRich(instanceRows) {
  * Safe: only matches known junk title pattern; never touches real household titles.
  */
 async function retireAgentTestJunkRich(instanceRows) {
+  if (!canMaintainHousehold()) return false;
   const junk = (instanceRows ?? []).filter((row) => {
     const status = row.status;
     return (
@@ -2914,6 +3031,11 @@ async function fetchRichBoard(status) {
     fetchPointsAdjustmentsRich(),
     fetchShareBoardRich(),
   ]);
+  // RLS returns no rows (not an error) once the session is gone; the signed-in
+  // person is always in people, so an empty list means signed out.
+  if (accountsEnabled && (peopleRows ?? []).length === 0) {
+    if (await handleSessionLost()) throw new Error("Signed out — sign in again.");
+  }
   shareNegotiations = shareBoard.negotiations;
   shareAllocations = shareBoard.allocations;
   let nextPeople = (peopleRows ?? [])
@@ -5037,6 +5159,18 @@ function fillMeSelect() {
   if (previous && people.some((p) => p.id === previous)) {
     meSelect.value = previous;
   }
+  if (accountsEnabled && session) {
+    // Children act only as themselves; parents may still act for anyone.
+    const restricted = isRestrictedSession();
+    if (restricted || !meSelect.value) {
+      if (people.some((p) => p.id === session.personId)) {
+        meSelect.value = session.personId;
+      }
+    }
+    meSelect.disabled = restricted;
+  } else {
+    meSelect.disabled = false;
+  }
   syncComposerAdminUi();
   syncIdentityBackground();
 }
@@ -5657,10 +5791,12 @@ function renderPeoplePanel() {
   row.append(nameInput, roleSelect, addBtn);
   const hint = document.createElement("p");
   hint.className = "field-hint";
-  hint.textContent =
-    "Parents are marked for future Auth. This UI is admin mode for now — anyone on the device can manage people.";
+  hint.textContent = accountsEnabled
+    ? "Parents are admins. Children can only mark tasks done. New people start with password 1234."
+    : "Parents are marked for future Auth. This UI is admin mode for now — anyone on the device can manage people.";
   addBlock.append(addTitle, row, hint);
   peoplePanelEl.append(addBlock);
+  if (accountsEnabled && isAdmin()) void refreshAccountStatus();
 
   if (peopleColorColumnMissing) {
     peoplePanelEl.append(buildPeopleColorSqlBanner());
@@ -5801,6 +5937,10 @@ function buildPeopleRow(person) {
   top.append(left, role);
   li.append(top);
 
+  if (accountsEnabled && isAdmin()) {
+    li.append(buildPeopleAccountLine(person));
+  }
+
   if (editorOpen) {
     li.append(buildPersonColorEditor(person, current));
   }
@@ -5894,6 +6034,7 @@ function buildPersonColorEditor(person, currentColor) {
 }
 
 function render() {
+  enforceRoleTabs();
   const releasedNow = absorbExpiredClaims();
   scheduleNextReleaseTick();
   if (releasedNow > 0) {
@@ -5924,7 +6065,9 @@ function render() {
   listEl.classList.remove("hidden");
   listEl.innerHTML = "";
   emptyEl.classList.toggle("hidden", chores.length > 0);
-  emptyEl.textContent = "Nothing here yet. Tap New task to add one.";
+  emptyEl.textContent = isAdmin()
+    ? "Nothing here yet. Tap New task to add one."
+    : "Nothing to do right now.";
   fillMeSelect();
   renderHomeProgress();
 
@@ -5943,8 +6086,9 @@ function render() {
         ? "All clear for now."
         : `${openCount} open ${openCount === 1 ? "task" : "tasks"} for the household.`;
   } else if (filter === "done") {
-    summaryEl.textContent =
-      "Recently finished work. Admin mode already awards points on Mark done; Approve remains for any leftover pending rows.";
+    summaryEl.textContent = accountsEnabled
+      ? "Recently finished work. Mark done adds points right away."
+      : "Recently finished work. Admin mode already awards points on Mark done; Approve remains for any leftover pending rows.";
   } else {
     summaryEl.textContent = "Everything on the household board.";
   }
@@ -6100,7 +6244,12 @@ function appendShareBanner(container, chore) {
 
   banner.append(title, body);
 
-  if (negotiation.status === "pending_agreement" && me?.id) {
+  if (negotiation.status === "pending_agreement" && isRestrictedSession()) {
+    const note = document.createElement("p");
+    note.className = "share-banner-note";
+    note.textContent = "A parent settles shared points.";
+    banner.append(note);
+  } else if (negotiation.status === "pending_agreement" && me?.id) {
     const mine = allocs.find((a) => a.personId === me.id);
     const actions = document.createElement("div");
     actions.className = "share-banner-actions";
@@ -6299,7 +6448,10 @@ function openTaskCard(chore) {
 
   // Footer: secondary on the left (Edit / Reject / Share), primary on the right (Mark done / Reopen / Approve).
   // "I'll do it" was removed — open tasks use Mark done only.
-  if (backend === "supabase-rich" || backend === "local" || backend === "supabase") {
+  if (
+    isAdmin() &&
+    (backend === "supabase-rich" || backend === "local" || backend === "supabase")
+  ) {
     const edit = document.createElement("button");
     edit.type = "button";
     edit.className = "ghost";
@@ -6313,6 +6465,7 @@ function openTaskCard(chore) {
 
   if (
     !done &&
+    isAdmin() &&
     chore.instanceStatus !== "waiting" &&
     (backend === "supabase-rich" || backend === "local")
   ) {
@@ -6366,7 +6519,7 @@ function openTaskCard(chore) {
       onCheckClick(chore);
     });
     actionsRight.append(markDone);
-  } else if (done) {
+  } else if (done && isAdmin()) {
     const reopen = document.createElement("button");
     reopen.type = "button";
     reopen.className = "ghost";
@@ -7368,7 +7521,7 @@ async function assessChore(chore, decision) {
 
 function onCheckClick(chore) {
   if (chore.status === "done" || chore.instanceStatus === "done") {
-    void reopenChore(chore);
+    if (isAdmin()) void reopenChore(chore);
     return;
   }
   if (chore.instanceStatus === "waiting") {
@@ -7382,11 +7535,19 @@ function openMarkDoneDialog(chore, { share = false } = {}) {
   pendingComplete = chore;
   completeTitleEl.textContent = chore.title;
   fillCompletePersonSelect();
-  if (chore.assigneePersonId && people.some((p) => p.id === chore.assigneePersonId)) {
+  const restricted = isRestrictedSession();
+  if (restricted) {
+    completePersonSelect.value = session.personId;
+    share = false;
+  } else if (chore.assigneePersonId && people.some((p) => p.id === chore.assigneePersonId)) {
     completePersonSelect.value = chore.assigneePersonId;
   } else if (meSelect?.value) {
     completePersonSelect.value = meSelect.value;
   }
+  completePersonSelect.disabled = restricted;
+  document
+    .querySelector("#share-complete-block")
+    ?.classList.toggle("hidden", restricted);
   completeMinutesInput.value = "";
   completeDifficultyInput.value = "";
   resetProofCameraUi();
@@ -7648,7 +7809,7 @@ document.querySelector("#complete-confirm")?.addEventListener("click", () => {
     return;
   }
   let shareParticipants = null;
-  if (shareEnabledInput?.checked) {
+  if (shareEnabledInput?.checked && !isRestrictedSession()) {
     if (shareTablesMissing && backend === "supabase-rich") {
       setStatus(shareSqlReminder());
       return;
@@ -7930,6 +8091,489 @@ cameraDialog?.addEventListener("close", () => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Accounts: login screen, session, password change / reset
+// ---------------------------------------------------------------------------
+
+function isLocked() {
+  return document.body.classList.contains("is-locked");
+}
+
+function setLocked(locked) {
+  document.body.classList.toggle("is-locked", locked);
+  loginScreen?.classList.toggle("hidden", !locked);
+}
+
+function syncAccountUi() {
+  const signedIn = accountsEnabled && Boolean(session);
+  adminHint?.classList.toggle("hidden", accountsEnabled || (!ADMIN_UI_MODE && !isAdmin()));
+  accountBar?.classList.toggle("hidden", !signedIn);
+  if (signedIn && accountNameEl) {
+    accountNameEl.textContent = `Signed in as ${session.displayName} · ${roleLabel(session.role)}`;
+  }
+  passwordNudge?.classList.toggle("hidden", !(signedIn && session.mustChangePassword));
+  newTaskToggle?.classList.toggle("hidden", !isAdmin());
+  for (const button of filterButtons) {
+    const adminOnly =
+      button.dataset.filter === "people" || button.dataset.filter === "manage";
+    button.classList.toggle("hidden", adminOnly && !isAdmin());
+  }
+}
+
+function enforceRoleTabs() {
+  if (isAdmin() || (filter !== "people" && filter !== "manage")) return;
+  filter = "open";
+  filterButtons.forEach((item) => {
+    const active = item.dataset.filter === "open";
+    item.classList.toggle("is-active", active);
+    item.setAttribute("aria-selected", active ? "true" : "false");
+  });
+}
+
+function isMissingRpcError(error) {
+  return (
+    String(error?.code || "") === "PGRST202" ||
+    error?.status === 404 ||
+    /Could not find the function/i.test(String(error?.message || ""))
+  );
+}
+
+function accountErrorMessage(result) {
+  const error = result?.error;
+  if (error === "locked") {
+    const mins = Math.max(1, Math.ceil(Number(result.retry_after_seconds || 60) / 60));
+    return `Too many wrong tries. Try again in ${mins} minute${mins === 1 ? "" : "s"}.`;
+  }
+  if (error === "invalid") {
+    const left = result.attempts_left;
+    return typeof left === "number" && left <= 3
+      ? `Wrong password. ${left} ${left === 1 ? "try" : "tries"} left before a short lock.`
+      : "Wrong password.";
+  }
+  if (error === "wrong_current") return "Current password is wrong.";
+  if (error === "weak") return result.message || "Pick a different password.";
+  if (error === "forbidden") return "Only parents can do that.";
+  if (error === "expired") return "Signed out — sign in again.";
+  return "Something went wrong — try again.";
+}
+
+function renderLoginPeople() {
+  if (!loginPeopleEl) return;
+  loginPeopleEl.innerHTML = "";
+  for (const person of loginPeople) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "login-person";
+    btn.setAttribute("role", "listitem");
+    const dot = document.createElement("span");
+    dot.className = "login-dot";
+    dot.setAttribute("aria-hidden", "true");
+    dot.style.setProperty(
+      "--dot-color",
+      normalizePersonColor(person.color) || defaultColorForId(person.id),
+    );
+    const name = document.createElement("span");
+    name.className = "login-person-name";
+    name.textContent = person.display_name;
+    const role = document.createElement("span");
+    role.className = "login-person-role";
+    role.textContent = roleLabel(person.role);
+    btn.append(dot, name, role);
+    btn.addEventListener("click", () => selectLoginPerson(person));
+    loginPeopleEl.append(btn);
+  }
+}
+
+function showLoginPicker() {
+  loginSelectedId = null;
+  loginForm?.classList.add("hidden");
+  loginPeopleEl?.classList.remove("hidden");
+  if (loginIntroEl) {
+    loginIntroEl.textContent =
+      loginPeople.length > 0
+        ? "Tap your name, then enter your password."
+        : "Can’t reach the household list — check your connection, then reload.";
+  }
+  if (loginStatusEl) loginStatusEl.textContent = "";
+}
+
+function selectLoginPerson(person) {
+  loginSelectedId = person.id;
+  if (loginSelectedName) loginSelectedName.textContent = person.display_name;
+  loginSelectedDot?.style.setProperty(
+    "--dot-color",
+    normalizePersonColor(person.color) || defaultColorForId(person.id),
+  );
+  if (loginUsernameInput) loginUsernameInput.value = person.display_name;
+  loginPeopleEl?.classList.add("hidden");
+  loginForm?.classList.remove("hidden");
+  if (loginIntroEl) loginIntroEl.textContent = "Enter your password.";
+  if (loginStatusEl) {
+    loginStatusEl.textContent = "";
+    loginStatusEl.classList.remove("is-ok");
+  }
+  if (loginPasswordInput) {
+    loginPasswordInput.value = "";
+    requestAnimationFrame(() => loginPasswordInput.focus());
+  }
+}
+
+function waitForLogin() {
+  setLocked(true);
+  renderLoginPeople();
+  showLoginPicker();
+  return new Promise((resolve) => {
+    loginResolve = resolve;
+  });
+}
+
+async function submitLogin(event) {
+  event.preventDefault();
+  if (!loginSelectedId) return;
+  const password = loginPasswordInput?.value ?? "";
+  if (!password) {
+    if (loginStatusEl) loginStatusEl.textContent = "Enter your password.";
+    loginPasswordInput?.focus();
+    return;
+  }
+  if (loginSubmitBtn) loginSubmitBtn.disabled = true;
+  if (loginStatusEl) {
+    loginStatusEl.textContent = "Signing in…";
+    loginStatusEl.classList.add("is-ok");
+  }
+  try {
+    const result = await supabaseRpc("chores_login", {
+      p_person_id: loginSelectedId,
+      p_password: password,
+      p_user_agent: navigator.userAgent.slice(0, 300),
+    });
+    if (!result?.ok) {
+      if (loginStatusEl) {
+        loginStatusEl.classList.remove("is-ok");
+        loginStatusEl.textContent = accountErrorMessage(result);
+      }
+      loginPasswordInput?.select();
+      return;
+    }
+    saveSession(sessionFromRpc(result.token, result));
+    localStorage.setItem(ME_KEY, session.personId);
+    if (loginPasswordInput) loginPasswordInput.value = "";
+    setLocked(false);
+    const resolve = loginResolve;
+    loginResolve = null;
+    resolve?.();
+  } catch (error) {
+    if (loginStatusEl) {
+      loginStatusEl.classList.remove("is-ok");
+      loginStatusEl.textContent = `Could not sign in: ${error.message}`;
+    }
+  } finally {
+    if (loginSubmitBtn) loginSubmitBtn.disabled = false;
+  }
+}
+
+/**
+ * Decide whether this deploy has accounts (accounts.sql pasted) and make sure
+ * a valid session exists before any board read.
+ */
+async function initAccounts() {
+  const forceLocal =
+    new URLSearchParams(location.search).get("local") === "1" ||
+    localStorage.getItem("chores.forceLocal") === "1";
+  if (forceLocal || !supabaseConfigured()) {
+    accountsEnabled = false;
+    return;
+  }
+  let list;
+  try {
+    list = await supabaseRpc("chores_login_people", {});
+  } catch (error) {
+    if (isMissingRpcError(error)) {
+      accountsEnabled = false;
+      localStorage.removeItem(ACCOUNTS_SEEN_KEY);
+      return;
+    }
+    console.warn("Accounts check failed", error);
+    accountsEnabled = localStorage.getItem(ACCOUNTS_SEEN_KEY) === "1";
+    if (accountsEnabled && !session) {
+      loginPeople = [];
+      await waitForLogin();
+    }
+    return;
+  }
+  accountsEnabled = true;
+  localStorage.setItem(ACCOUNTS_SEEN_KEY, "1");
+  loginPeople = Array.isArray(list) ? list : [];
+  if (session) {
+    try {
+      const result = await supabaseRpc("chores_session", { p_token: session.token });
+      if (result?.ok) {
+        saveSession(sessionFromRpc(session.token, result));
+        return;
+      }
+    } catch (error) {
+      console.warn("Session check failed; keeping this device signed in", error);
+      return;
+    }
+    saveSession(null);
+    localStorage.removeItem(SWR_CACHE_KEY);
+  }
+  await waitForLogin();
+}
+
+function signOutLocally() {
+  saveSession(null);
+  localStorage.removeItem(SWR_CACHE_KEY);
+  localStorage.removeItem(ME_KEY);
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = null;
+}
+
+/** @returns {Promise<boolean>} true when the session is gone (page reloads to login). */
+async function handleSessionLost() {
+  if (!accountsEnabled) return false;
+  if (sessionLostHandling) return true;
+  sessionLostHandling = true;
+  try {
+    if (session) {
+      try {
+        const result = await supabaseRpc("chores_session", { p_token: session.token });
+        if (result?.ok) return false;
+      } catch {
+        return false;
+      }
+    }
+    signOutLocally();
+    location.reload();
+    return true;
+  } finally {
+    sessionLostHandling = false;
+  }
+}
+
+async function logout() {
+  const token = session?.token;
+  try {
+    if (token) await supabaseRpc("chores_logout", { p_token: token });
+  } catch (error) {
+    console.warn("Logout RPC failed; clearing this device anyway", error);
+  }
+  signOutLocally();
+  location.reload();
+}
+
+function openAccountDialog() {
+  if (!session || !accountDialog) return;
+  if (accountSubtitle) {
+    accountSubtitle.textContent = `Signed in as ${session.displayName} · ${roleLabel(session.role)}`;
+  }
+  if (accountUsernameInput) accountUsernameInput.value = session.displayName;
+  for (const input of [accountCurrentInput, accountNewInput, accountConfirmInput]) {
+    if (input) input.value = "";
+  }
+  if (accountStatusEl) {
+    accountStatusEl.textContent = session.mustChangePassword
+      ? "You’re on the default password 1234."
+      : "";
+    accountStatusEl.classList.remove("is-ok");
+  }
+  if (typeof accountDialog.showModal === "function") accountDialog.showModal();
+  requestAnimationFrame(() => accountCurrentInput?.focus());
+}
+
+async function submitPasswordChange(event) {
+  event.preventDefault();
+  if (!session) return;
+  const current = accountCurrentInput?.value ?? "";
+  const next = accountNewInput?.value ?? "";
+  const confirm = accountConfirmInput?.value ?? "";
+  const say = (message, ok = false) => {
+    if (!accountStatusEl) return;
+    accountStatusEl.textContent = message;
+    accountStatusEl.classList.toggle("is-ok", ok);
+  };
+  if (!current || !next) {
+    say("Enter your current and new password.");
+    return;
+  }
+  if (next !== confirm) {
+    say("New passwords don’t match.");
+    accountConfirmInput?.focus();
+    return;
+  }
+  const saveBtn = document.querySelector("#account-save");
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const result = await supabaseRpc("chores_change_password", {
+      p_token: session.token,
+      p_current_password: current,
+      p_new_password: next,
+    });
+    if (!result?.ok) {
+      if (result?.error === "expired") {
+        await handleSessionLost();
+        return;
+      }
+      say(accountErrorMessage(result));
+      return;
+    }
+    saveSession({ ...session, mustChangePassword: false });
+    syncAccountUi();
+    for (const input of [accountCurrentInput, accountNewInput, accountConfirmInput]) {
+      if (input) input.value = "";
+    }
+    say("Password changed.", true);
+    setStatus("Password changed. Other devices were signed out.", { tone: "ok" });
+  } catch (error) {
+    say(`Could not change password: ${error.message}`);
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+let accountStatusFetching = false;
+
+async function refreshAccountStatus() {
+  if (accountStatusFetching || !session || !isAdmin()) return;
+  accountStatusFetching = true;
+  try {
+    const result = await supabaseRpc("chores_account_status", { p_token: session.token });
+    if (!result?.ok) return;
+    const next = new Map(
+      (result.accounts ?? []).map((a) => [
+        String(a.person_id),
+        {
+          mustChangePassword: Boolean(a.must_change_password),
+          lockedUntil: a.locked_until ?? null,
+          lastLoginAt: a.last_login_at ?? null,
+        },
+      ]),
+    );
+    const changed =
+      JSON.stringify([...next.entries()]) !==
+      JSON.stringify([...accountStatusById.entries()]);
+    accountStatusById = next;
+    if (changed && filter === "people") renderPeoplePanel();
+  } catch (error) {
+    console.warn("Account status fetch failed", error);
+  } finally {
+    accountStatusFetching = false;
+  }
+}
+
+function buildPeopleAccountLine(person) {
+  const line = document.createElement("div");
+  line.className = "people-account-line";
+  const label = document.createElement("span");
+  const status = accountStatusById.get(person.id);
+  const lockedMs = status?.lockedUntil ? Date.parse(status.lockedUntil) : NaN;
+  if (!status) {
+    label.textContent = "Password: checking…";
+  } else if (!Number.isNaN(lockedMs) && lockedMs > Date.now()) {
+    label.textContent = "Locked after wrong tries — reset to unlock";
+    label.className = "is-default";
+  } else if (status.mustChangePassword) {
+    label.textContent = "Still on default password 1234";
+    label.className = "is-default";
+  } else {
+    label.textContent = "Password set";
+  }
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "ghost";
+  btn.textContent = "Reset password";
+  btn.addEventListener("click", () => openResetPasswordDialog(person));
+  line.append(label, btn);
+  return line;
+}
+
+function openResetPasswordDialog(person) {
+  if (!resetPasswordDialog) return;
+  resetPasswordPersonId = person.id;
+  if (resetPasswordTitle) {
+    resetPasswordTitle.textContent = `Reset password for ${person.displayName}`;
+  }
+  if (resetPasswordValue) resetPasswordValue.value = "";
+  if (resetPasswordStatus) {
+    resetPasswordStatus.textContent = "";
+    resetPasswordStatus.classList.remove("is-ok");
+  }
+  if (typeof resetPasswordDialog.showModal === "function") {
+    resetPasswordDialog.showModal();
+  }
+  requestAnimationFrame(() => resetPasswordValue?.focus());
+}
+
+async function submitPasswordReset(event) {
+  event.preventDefault();
+  const personId = resetPasswordPersonId;
+  if (!personId || !session) return;
+  const raw = resetPasswordValue?.value ?? "";
+  const value = raw.trim() ? raw : null;
+  const person = people.find((p) => p.id === personId);
+  const saveBtn = document.querySelector("#reset-password-save");
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const result = await supabaseRpc("chores_reset_password", {
+      p_token: session.token,
+      p_person_id: personId,
+      p_new_password: value,
+    });
+    if (!result?.ok) {
+      if (resetPasswordStatus) resetPasswordStatus.textContent = accountErrorMessage(result);
+      return;
+    }
+    if (personId === session.personId) {
+      saveSession({ ...session, mustChangePassword: Boolean(result.default_password) });
+      syncAccountUi();
+    }
+    resetPasswordPersonId = null;
+    resetPasswordDialog?.close();
+    setStatus(
+      result.default_password
+        ? `${person?.displayName || "Password"} reset to 1234.`
+        : `New password set for ${person?.displayName || "them"}.`,
+      { tone: "ok" },
+    );
+    await refreshAccountStatus();
+  } catch (error) {
+    if (resetPasswordStatus) {
+      resetPasswordStatus.textContent = `Could not reset: ${error.message}`;
+    }
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+loginForm?.addEventListener("submit", (event) => {
+  void submitLogin(event);
+});
+document.querySelector("#login-back")?.addEventListener("click", () => {
+  showLoginPicker();
+});
+document.querySelector("#account-open")?.addEventListener("click", () => {
+  openAccountDialog();
+});
+document.querySelector("#password-nudge-change")?.addEventListener("click", () => {
+  openAccountDialog();
+});
+document.querySelector("#account-close")?.addEventListener("click", () => {
+  accountDialog?.close();
+});
+document.querySelector("#account-logout")?.addEventListener("click", () => {
+  void logout();
+});
+accountForm?.addEventListener("submit", (event) => {
+  void submitPasswordChange(event);
+});
+resetPasswordForm?.addEventListener("submit", (event) => {
+  void submitPasswordReset(event);
+});
+document.querySelector("#reset-password-cancel")?.addEventListener("click", () => {
+  resetPasswordPersonId = null;
+  resetPasswordDialog?.close();
+});
+
 function startPolling() {
   if (pollTimer) clearInterval(pollTimer);
   const ms = Number(CONFIG.pollIntervalMs) || 10000;
@@ -7941,7 +8585,7 @@ function startPolling() {
   }
 
   pollTimer = setInterval(() => {
-    if (document.visibilityState === "hidden") return;
+    if (document.visibilityState === "hidden" || isLocked()) return;
     void loadChores({ quiet: true }).catch((error) => {
       console.warn("Poll failed", error);
     });
@@ -8143,6 +8787,7 @@ form.addEventListener("submit", async (event) => {
 document.addEventListener("visibilitychange", () => {
   if (
     document.visibilityState === "visible" &&
+    !isLocked() &&
     (backend === "supabase" || backend === "supabase-rich")
   ) {
     void loadChores({ quiet: true }).catch(() => {});
@@ -8179,13 +8824,24 @@ if ("serviceWorker" in navigator) {
   });
 }
 
+// A device that has seen accounts never paints household data before a login.
+if (localStorage.getItem(ACCOUNTS_SEEN_KEY) === "1") {
+  accountsEnabled = true;
+  if (!session) {
+    setLocked(true);
+    if (loginIntroEl) loginIntroEl.textContent = "Loading…";
+  }
+}
+
 syncComposerAdminUi();
 setComposerOpen(false);
 
 // Instant first paint from cache while backend detection + fetch run.
-paintFromSwrCache();
+if (!accountsEnabled || session) paintFromSwrCache();
 
 void (async () => {
+  await initAccounts();
+  syncComposerAdminUi();
   backend = await detectBackend();
   backendReady = true;
   if (pendingReleaseIds.size > 0) schedulePersistReleases();

@@ -251,3 +251,12 @@ create policy share_allocations_anon_update
 
 create policy share_allocations_anon_delete
   on public.share_allocations for delete to anon using (true);
+
+-- When accounts.sql is installed, put the session-scoped policies back
+-- (the open anon policies above would otherwise re-open writes).
+do $$
+begin
+  if to_regprocedure('public.chores_apply_account_policies()') is not null then
+    perform public.chores_apply_account_policies();
+  end if;
+end $$;

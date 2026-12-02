@@ -24,10 +24,48 @@
       href="https://fonts.googleapis.com/css2?family=Figtree:wght@500;600;700&family=Fraunces:opsz,wght@9..144,600;9..144,700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./styles.css?v=20261201a" />
+    <link rel="stylesheet" href="./styles.css?v=20261202a" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
+    <section id="login-screen" class="login-screen hidden" aria-labelledby="login-heading">
+      <div class="login-card">
+        <p class="brand">Chores</p>
+        <h1 id="login-heading" class="login-heading">Who’s using Chores?</h1>
+        <p id="login-intro" class="login-intro">Tap your name, then enter your password.</p>
+        <div id="login-people" class="login-people" role="list"></div>
+        <form id="login-form" class="login-form hidden" autocomplete="on">
+          <p class="login-selected">
+            <span id="login-selected-dot" class="login-dot" aria-hidden="true"></span>
+            <span id="login-selected-name"></span>
+          </p>
+          <input
+            type="text"
+            id="login-username"
+            name="username"
+            autocomplete="username"
+            class="visually-hidden"
+            tabindex="-1"
+            aria-hidden="true"
+          />
+          <label class="field-label" for="login-password">Password</label>
+          <input
+            id="login-password"
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            enterkeyhint="go"
+            maxlength="72"
+            required
+          />
+          <p id="login-status" class="login-status" role="status" aria-live="polite"></p>
+          <div class="login-actions">
+            <button type="button" id="login-back" class="ghost">Not me</button>
+            <button type="submit" id="login-submit" class="primary">Sign in</button>
+          </div>
+        </form>
+      </div>
+    </section>
     <div class="app">
       <header class="top">
         <div class="brand-block">
@@ -42,6 +80,14 @@
           <p id="admin-hint" class="admin-hint" role="status">
             Admin mode — edit, points, people, manage, assess. Logins later.
           </p>
+          <div id="account-bar" class="account-bar hidden">
+            <span id="account-name" class="account-name"></span>
+            <button type="button" id="account-open" class="ghost">Account</button>
+          </div>
+        </div>
+        <div id="password-nudge" class="password-nudge hidden" role="status">
+          <p>You’re still using the default password <strong>1234</strong>. Change it so nobody else can sign in as you.</p>
+          <button type="button" id="password-nudge-change" class="primary">Change password</button>
         </div>
         <div class="filters" role="tablist" aria-label="Chore filters">
           <button class="filter is-active" data-filter="open" role="tab" aria-selected="true">
@@ -317,7 +363,7 @@
         </div>
 
         <p class="field-hint" id="complete-points-hint">
-          In admin mode, Done adds the task’s points to this week’s scoreboard right away.
+          Done adds the task’s points to this week’s scoreboard right away.
           Shared tasks wait for agreement first.
         </p>
         <div class="sheet-actions">
@@ -439,6 +485,58 @@
       </form>
     </dialog>
 
+    <dialog id="account-dialog" class="sheet">
+      <form id="account-form" class="sheet-body" autocomplete="on">
+        <h2 class="sheet-title">Your account</h2>
+        <p id="account-subtitle" class="sheet-subtitle"></p>
+        <input
+          type="text"
+          id="account-username"
+          name="username"
+          autocomplete="username"
+          class="visually-hidden"
+          tabindex="-1"
+          aria-hidden="true"
+        />
+        <label class="field-label" for="account-current">Current password</label>
+        <input id="account-current" type="password" autocomplete="current-password" maxlength="72" />
+        <label class="field-label" for="account-new">New password</label>
+        <input id="account-new" type="password" autocomplete="new-password" maxlength="72" />
+        <label class="field-label" for="account-confirm">New password again</label>
+        <input id="account-confirm" type="password" autocomplete="new-password" maxlength="72" />
+        <p class="field-hint">At least 4 characters, not 1234. Your other devices get signed out.</p>
+        <p id="account-status" class="login-status" role="status" aria-live="polite"></p>
+        <div class="sheet-actions">
+          <div class="sheet-actions-start">
+            <button type="button" id="account-logout" class="danger">Log out</button>
+          </div>
+          <div class="sheet-actions-end">
+            <button type="button" id="account-close" class="ghost">Close</button>
+            <button type="submit" id="account-save" class="primary">Change password</button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="reset-password-dialog" class="sheet">
+      <form id="reset-password-form" class="sheet-body" autocomplete="off">
+        <h2 class="sheet-title" id="reset-password-title">Reset password</h2>
+        <p class="sheet-subtitle">
+          Leave blank to go back to <strong>1234</strong> (they’ll be nudged to change it).
+          Their devices get signed out.
+        </p>
+        <label class="field-label" for="reset-password-value">New password</label>
+        <input id="reset-password-value" type="text" maxlength="72" placeholder="1234" autocomplete="off" />
+        <p id="reset-password-status" class="login-status" role="status" aria-live="polite"></p>
+        <div class="sheet-actions">
+          <div class="sheet-actions-end">
+            <button type="button" id="reset-password-cancel" class="ghost">Cancel</button>
+            <button type="submit" id="reset-password-save" class="primary">Reset password</button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="camera-dialog" class="sheet">
       <div class="sheet-body">
         <h2 class="sheet-title">Take a photo</h2>
@@ -464,7 +562,7 @@
       </div>
     </dialog>
 
-    <script src="./config.js?v=20261201a"></script>
-    <script src="./app.js?v=20261201a" type="module"></script>
+    <script src="./config.js?v=20261202a"></script>
+    <script src="./app.js?v=20261202a" type="module"></script>
   </body>
 </html>
